@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TailScope — Solana Long-Tail Token Radar</title>
+<meta name="description" content="TailScope surfaces under-the-radar Solana ecosystem tokens using CoinGecko API data and a transparent Under-the-Radar Score.">
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📡</text></svg>">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <div>
+      <h1>📡 TailScope</h1>
+      <p class="tagline">A long-tail radar for Solana ecosystem tokens. The top 20 by market cap are
+      excluded on purpose — this is where the overlooked tokens live.</p>
+    </div>
+    <div class="global-stats" id="globalStats" hidden>
+      <div class="stat"><span class="stat-label">Total crypto market cap</span><span class="stat-value" id="statMcap">—</span></div>
+      <div class="stat"><span class="stat-label">Market cap 24h</span><span class="stat-value" id="statMcapChange">—</span></div>
+      <div class="stat"><span class="stat-label">24h volume</span><span class="stat-value" id="statVolume">—</span></div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section class="controls" aria-label="Controls">
+    <input type="search" id="searchInput" placeholder="Search name or symbol…" aria-label="Search tokens">
+    <select id="moverFilter" aria-label="Filter by price movement">
+      <option value="all">All movers</option>
+      <option value="gainers24">Gainers (24h)</option>
+      <option value="losers24">Losers (24h)</option>
+      <option value="gainers7d">Gainers (7d)</option>
+      <option value="losers7d">Losers (7d)</option>
+    </select>
+    <select id="capFilter" aria-label="Filter by market cap band">
+      <option value="all">All cap bands</option>
+      <option value="micro">Micro &lt; $10M</option>
+      <option value="small">Small $10M – $100M</option>
+      <option value="mid">Mid $100M – $1B</option>
+      <option value="large">Large &gt; $1B</option>
+    </select>
+    <div class="view-toggle" role="group" aria-label="View mode">
+      <button id="viewTableBtn" class="toggle-btn active" type="button">Table</button>
+      <button id="viewCardsBtn" class="toggle-btn" type="button">Cards</button>
+    </div>
+    <button id="refreshBtn" type="button">↻ Refresh</button>
+    <label class="auto-refresh"><input type="checkbox" id="autoRefreshChk" checked> Auto-refresh (3 min)</label>
+  </section>
+
+  <p class="status-line">
+    <span id="statusText">Loading…</span>
+    <span id="lastUpdated"></span>
+  </p>
+  <p class="excluded-note" id="excludedNote" hidden></p>
+
+  <div class="error-banner" id="errorBanner" hidden></div>
+  <div class="loading" id="loadingIndicator">Fetching the long tail from CoinGecko…</div>
+
+  <section id="tableView">
+    <div class="table-scroll">
+      <table id="radarTable">
+        <thead>
+          <tr>
+            <th data-sort="score" class="sortable sorted-desc">Radar Score</th>
+            <th data-sort="name" class="sortable">Token</th>
+            <th data-sort="current_price" class="sortable num">Price</th>
+            <th data-sort="change24" class="sortable num">24h %</th>
+            <th data-sort="change7d" class="sortable num">7d %</th>
+            <th data-sort="total_volume" class="sortable num">Volume 24h</th>
+            <th data-sort="market_cap" class="sortable num">Market Cap</th>
+            <th data-sort="volRatio" class="sortable num">Vol / MCap</th>
+            <th>Last 7 days</th>
+          </tr>
+        </thead>
+        <tbody id="radarBody"></tbody>
+      </table>
+    </div>
+    <p class="empty-note" id="tableEmpty" hidden>No tokens match the current filters.</p>
+  </section>
+
+  <section id="cardsView" hidden>
+    <div class="cards-grid" id="cardsGrid"></div>
+    <p class="empty-note" id="cardsEmpty" hidden>No tokens match the current filters.</p>
+  </section>
+
+  <section class="methodology" id="methodology">
+    <h2>How the Under-the-Radar Score works</h2>
+    <p>Every token gets a score from <strong>0 to 100</strong>. The formula is deliberately simple and
+    fully transparent — the same calculation runs in <code>app.js</code> (<code>computeScore</code>):</p>
+    <ul>
+      <li><strong>7d momentum — 40%</strong>: the 7-day price change, clamped to the range
+      −50% … +100% and mapped linearly to 0–1. Steady climbers score higher than flat or falling tokens.</li>
+      <li><strong>Trading intensity — 35%</strong>: 24h volume ÷ market cap, log-scaled. A small token
+      trading a large fraction of its own market cap is actively being discovered.</li>
+      <li><strong>Small-cap bonus — 25%</strong>: the smaller the market cap (log scale, $100K → $10B),
+      the bigger the bonus. The long tail is the point of this radar.</li>
+    </ul>
+    <p>Fixed input ranges (not per-refresh normalisation) are used, so a token's score is comparable
+    across refreshes. Missing data points count as neutral/zero rather than being hidden.
+    This is a discovery tool, <em>not</em> financial advice.</p>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>Data powered by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener">CoinGecko API</a>.
+    TailScope is an open-source hackathon project built for the Superteam “Long Tail” hackathon (Solana × CoinGecko).</p>
+  </div>
+</footer>
+
+<!-- Optional local config: copy config.example.js to config.js and paste your own key.
+     config.js is gitignored; if it is absent the app uses the public (rate-limited) API. -->
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
