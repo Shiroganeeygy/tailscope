@@ -18,11 +18,12 @@ Built for the **Superteam “Long Tail” hackathon** (Solana × CoinGecko).
 
 > _Drop screenshots into `docs/` and link them here._
 > Run the app locally (see [Setup](#-setup)), then capture the radar table,
-> the token detail modal with its price chart, and the DEX pools section.
+> the heatmap, the token detail modal with its price chart, the compare view,
+> and the DEX pools section.
 
-| Radar (table) | Token detail | DEX pools |
-| --- | --- | --- |
-| `docs/radar.png` | `docs/detail.png` | `docs/pools.png` |
+| Radar (table) | Heatmap | Token detail | Compare | DEX pools |
+| --- | --- | --- | --- | --- |
+| `docs/radar.png` | `docs/heatmap.png` | `docs/detail.png` | `docs/compare.png` | `docs/pools.png` |
 
 ## ✨ Features
 
@@ -30,10 +31,26 @@ Built for the **Superteam “Long Tail” hackathon** (Solana × CoinGecko).
   top 20 majors excluded on purpose (they are listed, by name, so nothing is hidden).
 - **Under-the-Radar Score (0–100)** — a documented, unit-tested formula combining
   7-day momentum, trading intensity (volume ÷ market cap), and a small-cap bonus.
-- **Long Tail Index** — an aggregate strip computed from the radar set: tokens
-  tracked, median 7d change, % of tokens green, total long-tail market cap and volume.
-- **Token detail view** — click any token for a modal with a 7d/30d price chart
-  (drawn on canvas from CoinGecko market-chart data), ATH, supply, and links.
+- **Long Tail Index** — a gradient hero of stat cards computed from the radar
+  set: tokens tracked, median 7d change, % of tokens green, total long-tail
+  market cap and volume (numbers animate on refresh).
+- **Token logos everywhere** — table, cards, heatmap, trending, watchlist,
+  detail and compare views all carry the token's CoinGecko image.
+- **Token detail view** — click any token for a modal with a 24h/7d/30d/90d
+  price chart (canvas, from CoinGecko market-chart data), a 24h low–high range
+  bar with the current price marked, ATH **and** ATL with distances, FDV,
+  supply stats (circulating / total / max), category tags, description and links.
+- **Heatmap view** — a treemap-style grid of the radar set: box size ≈ market
+  cap, colour = 7d change intensity; click any box for the detail view.
+- **Compare tool** — pick any two radar tokens for a head-to-head: side-by-side
+  stats plus an overlaid, normalised 30-day price chart (% from start).
+- **Screener presets** — one-click chips: 💎 *Hidden Gems* (score ≥ 70,
+  micro/small cap), 🚀 *Momentum* (7d > +30%), 🔥 *High Turnover* (top-quartile
+  volume/market cap), 🧲 *Oversold* (7d < −30% but score still mid-range).
+- **Snapshot deltas** — TailScope remembers the radar from your last visit
+  (in `localStorage`): every score shows a ▲/▼ change since then, and tokens
+  that just entered the radar wear a **NEW** badge.
+- **CSV export** — download the current filtered/sorted radar view as CSV.
 - **Trending strip** — CoinGecko's trending coins, with Solana-ecosystem members
   surfaced first and marked ◎.
 - **Solana DEX Pools** — trending on-chain pools from the CoinGecko Onchain API
@@ -43,7 +60,12 @@ Built for the **Superteam “Long Tail” hackathon** (Solana × CoinGecko).
 - **Watchlist** — star tokens; the list persists in `localStorage`, with a
   “Watchlist only” filter.
 - **Full filtering & sorting** — search, gainers/losers (24h & 7d), market-cap
-  bands, sortable columns, table/cards views, auto-refresh.
+  bands, sortable columns, table/cards/heatmap views, auto-refresh.
+- **Polished UI** — glassy sticky header, Solana purple→green gradient hero,
+  tier-coloured score pills, a glowing sparkline for the top scorer, skeleton
+  shimmer, entrance animations (all disabled under `prefers-reduced-motion`),
+  and a layout that adapts from mobile to wide desktop. No CDN anything —
+  system fonts only, so it works fully offline-safe on GitHub Pages.
 - **Rate-limit friendly** — responses are cached in `localStorage` (5-minute TTL),
   HTTP 429s are retried with exponential backoff, and stale cache is served
   (and labelled) instead of an error when the API is unreachable.
@@ -59,11 +81,14 @@ tailscope/
 ├── styles.css            # dark theme, Solana purple/green accents
 ├── config.example.js     # template → copy to config.js (gitignored)
 ├── lib.js                # PURE logic: score, Long Tail Index, formatting,
-│                         # filtering, sorting — unit-tested, no DOM/network
+│                         # filtering, sorting, heatmap prep, screener presets,
+│                         # CSV export, compare normalisation, snapshot deltas
+│                         # — unit-tested, no DOM/network
 ├── api.js                # CoinGecko client: auth header, localStorage cache,
 │                         # 429 exponential backoff, stale-cache fallback
-├── app.js                # UI wiring: rendering, sparklines & chart (canvas),
-│                         # detail modal, watchlist, auto-refresh
+├── app.js                # UI wiring: table/cards/heatmap rendering, sparklines
+│                         # & charts (canvas), detail + compare modals,
+│                         # watchlist, snapshot deltas, CSV export, auto-refresh
 ├── tests/
 │   └── lib.test.js       # node:test suite for lib.js (mocked fixtures)
 ├── .github/workflows/
@@ -85,8 +110,8 @@ Every byte of market data in TailScope comes from CoinGecko. Endpoints used:
 | `GET /coins/markets` (`category=solana-ecosystem` or `solana-meme-coins`, `sparkline=true`, `price_change_percentage=24h,7d`, 250/page) | Radar table & cards | Price, 24h/7d change, volume, market cap, 7d sparklines — the raw inputs of the Under-the-Radar Score and the Long Tail Index |
 | `GET /global` | Header stats | Total crypto market cap, its 24h change, and total 24h volume for context |
 | `GET /search/trending` | Trending strip | Trending coins; ids are matched against the loaded Solana set and ecosystem members are surfaced first (◎) |
-| `GET /coins/{id}` (`market_data=true`) | Detail modal | Rank, current price, 24h/7d/30d changes, market cap, volume, ATH & distance from ATH, circulating/total supply, description, homepage |
-| `GET /coins/{id}/market_chart` (`days=7` / `days=30`) | Detail modal chart | The price chart drawn on canvas, with low/high range labels |
+| `GET /coins/{id}` (`market_data=true`) | Detail modal, compare tool | Rank, current price, 24h/7d/30d/1y changes, 24h low/high (range bar), market cap, FDV, volume, ATH & ATL with distances, circulating/total/max supply, category tags, description, homepage & explorer links |
+| `GET /coins/{id}/market_chart` (`days=1` / `7` / `30` / `90`) | Detail modal chart, compare overlay | The price chart drawn on canvas with low/high labels; for compare, two series are normalised to % change from start and overlaid on one chart |
 | `GET /onchain/networks/solana/trending_pools` | Solana DEX Pools section | Trending Solana pools: base-token price, 24h price change, 24h volume, liquidity (reserve), FDV, and the DEX name |
 
 Authentication follows CoinGecko's documented schemes: a **Demo** key is sent
@@ -143,7 +168,9 @@ The only "secret" in the project is that one key, documented in `.env.example`
 ## ✅ Tests & CI
 
 ```bash
-node --test        # 23 unit tests over the score, index, filters, formatting
+node --test        # 42 unit tests: score, index, filters, formatting, plus
+                   # heatmap prep, presets, CSV export, series normalisation,
+                   # range position and snapshot deltas
 npm run check      # node --check over every JS file
 ```
 
@@ -155,6 +182,9 @@ touches the network or a real API key.
 
 - CoinGecko's free/public tier is rate-limited; TailScope caches aggressively
   (5-minute TTL) and labels stale data when it has to serve it.
+- Snapshot deltas compare against the first successful load of your previous
+  visit; the two datasets share one snapshot slot, so switching datasets
+  re-baselines the deltas on the next visit.
 - TailScope is a discovery tool for a hackathon. It is **not financial advice**.
 
 ## 📄 License

@@ -12,35 +12,47 @@
 
 <header class="site-header">
   <div class="wrap header-inner">
-    <div>
-      <h1>📡 TailScope</h1>
+    <div class="brand">
+      <h1><span class="logo-mark">📡</span> <span class="logo-text">TailScope</span></h1>
       <p class="tagline">A long-tail radar for Solana ecosystem tokens. The top 20 by market cap are
       excluded on purpose — this is where the overlooked tokens live.</p>
     </div>
     <div class="global-stats" id="globalStats" hidden>
-      <div class="stat"><span class="stat-label">Total crypto market cap</span><span class="stat-value" id="statMcap">—</span></div>
-      <div class="stat"><span class="stat-label">Market cap 24h</span><span class="stat-value" id="statMcapChange">—</span></div>
-      <div class="stat"><span class="stat-label">24h volume</span><span class="stat-value" id="statVolume">—</span></div>
+      <div class="stat glass"><span class="stat-label">Total crypto market cap</span><span class="stat-value" id="statMcap">—</span></div>
+      <div class="stat glass"><span class="stat-label">Market cap 24h</span><span class="stat-value" id="statMcapChange">—</span></div>
+      <div class="stat glass"><span class="stat-label">24h volume</span><span class="stat-value" id="statVolume">—</span></div>
     </div>
   </div>
 </header>
 
 <main class="wrap">
 
-  <section class="index-strip" id="indexStrip" hidden aria-label="Long Tail Index">
-    <h2 class="strip-title">Long Tail Index <span class="strip-sub">aggregated from the radar set below</span></h2>
-    <div class="index-stats">
-      <div class="stat"><span class="stat-label">Tokens tracked</span><span class="stat-value" id="idxCount">—</span></div>
-      <div class="stat"><span class="stat-label">Median 7d change</span><span class="stat-value" id="idxMedian7d">—</span></div>
-      <div class="stat"><span class="stat-label">Tokens green (7d)</span><span class="stat-value" id="idxGreen">—</span></div>
-      <div class="stat"><span class="stat-label">Long-tail market cap</span><span class="stat-value" id="idxMcap">—</span></div>
-      <div class="stat"><span class="stat-label">Long-tail volume 24h</span><span class="stat-value" id="idxVolume">—</span></div>
+  <section class="hero" id="indexStrip" hidden aria-label="Long Tail Index">
+    <div class="hero-head">
+      <h2>Long Tail Index</h2>
+      <span class="hero-sub">aggregated live from the radar set below · score deltas compare against your last visit</span>
+    </div>
+    <div class="hero-cards">
+      <div class="hero-card"><span class="stat-label">Tokens tracked</span><span class="stat-value big" id="idxCount">—</span></div>
+      <div class="hero-card"><span class="stat-label">Median 7d change</span><span class="stat-value big" id="idxMedian7d">—</span></div>
+      <div class="hero-card"><span class="stat-label">Tokens green (7d)</span><span class="stat-value big" id="idxGreen">—</span></div>
+      <div class="hero-card"><span class="stat-label">Long-tail market cap</span><span class="stat-value big" id="idxMcap">—</span></div>
+      <div class="hero-card"><span class="stat-label">Long-tail volume 24h</span><span class="stat-value big" id="idxVolume">—</span></div>
     </div>
   </section>
 
   <section class="trending" id="trendingSection" hidden aria-label="Trending coins">
     <h2 class="strip-title">🔥 Trending on CoinGecko <span class="strip-sub" id="trendingNote"></span></h2>
     <div class="trending-strip" id="trendingStrip"></div>
+  </section>
+
+  <section class="presets" aria-label="Screener presets">
+    <span class="presets-label">Screener:</span>
+    <button type="button" class="chip preset-chip active" data-preset="none">All tokens</button>
+    <button type="button" class="chip preset-chip" data-preset="gems">💎 Hidden Gems</button>
+    <button type="button" class="chip preset-chip" data-preset="momentum">🚀 Momentum</button>
+    <button type="button" class="chip preset-chip" data-preset="turnover">🔥 High Turnover</button>
+    <button type="button" class="chip preset-chip" data-preset="oversold">🧲 Oversold</button>
   </section>
 
   <section class="controls" aria-label="Controls">
@@ -67,9 +79,19 @@
     <div class="view-toggle" role="group" aria-label="View mode">
       <button id="viewTableBtn" class="toggle-btn active" type="button">Table</button>
       <button id="viewCardsBtn" class="toggle-btn" type="button">Cards</button>
+      <button id="viewHeatmapBtn" class="toggle-btn" type="button">Heatmap</button>
     </div>
+    <button id="exportBtn" type="button" title="Download the current view as CSV">⬇ CSV</button>
     <button id="refreshBtn" type="button">↻ Refresh</button>
     <label class="auto-refresh"><input type="checkbox" id="autoRefreshChk" checked> Auto-refresh (3 min)</label>
+  </section>
+
+  <section class="compare-bar" aria-label="Compare tokens">
+    <span class="presets-label">⚖ Compare:</span>
+    <select id="compareA" aria-label="First token to compare"></select>
+    <span class="vs">vs</span>
+    <select id="compareB" aria-label="Second token to compare"></select>
+    <button id="compareBtn" type="button">Compare</button>
   </section>
 
   <p class="status-line">
@@ -108,6 +130,12 @@
     <p class="empty-note" id="cardsEmpty" hidden>No tokens match the current filters.</p>
   </section>
 
+  <section id="heatmapView" hidden aria-label="Market heatmap">
+    <div class="heatmap" id="heatmapGrid"></div>
+    <p class="heatmap-legend">Box size ≈ market cap · colour = 7d change (green up, red down) · click a box for details</p>
+    <p class="empty-note" id="heatmapEmpty" hidden>No tokens match the current filters.</p>
+  </section>
+
   <section class="pools" id="poolsSection" hidden aria-label="Trending Solana DEX pools">
     <h2 class="strip-title">🌊 Solana DEX Pools <span class="strip-sub">trending on-chain via the CoinGecko Onchain API</span></h2>
     <div class="pools-grid" id="poolsGrid"></div>
@@ -116,7 +144,7 @@
   <section class="methodology" id="methodology">
     <h2>How the Under-the-Radar Score works</h2>
     <p>Every token gets a score from <strong>0 to 100</strong>. The formula is deliberately simple and
-    fully transparent — the same calculation runs in <code>js/lib.js</code> (<code>computeScore</code>)
+    fully transparent — the same calculation runs in <code>lib.js</code> (<code>computeScore</code>)
     and is covered by the unit tests in <code>tests/</code>:</p>
     <ul>
       <li><strong>7d momentum — 40%</strong>: the 7-day price change, clamped to the range
@@ -127,8 +155,9 @@
       the bigger the bonus. The long tail is the point of this radar.</li>
     </ul>
     <p>Fixed input ranges (not per-refresh normalisation) are used, so a token's score is comparable
-    across refreshes. Missing data points count as neutral/zero rather than being hidden.
-    Click any token for a full detail view with a price chart. This is a discovery tool,
+    across refreshes — and TailScope remembers your last visit: the ▲/▼ next to each score is the
+    change since then, and <span class="new-badge static">NEW</span> marks tokens that just entered
+    the radar. Click any token for a full detail view with price charts. This is a discovery tool,
     <em>not</em> financial advice.</p>
   </section>
 
@@ -146,6 +175,15 @@
     <button class="modal-close" id="detailClose" type="button" aria-label="Close details">×</button>
     <div id="detailContent">
       <p class="loading">Loading token details…</p>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="compareModal" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="Compare tokens">
+    <button class="modal-close" id="compareClose" type="button" aria-label="Close comparison">×</button>
+    <div id="compareContent">
+      <p class="loading">Loading comparison…</p>
     </div>
   </div>
 </div>

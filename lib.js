@@ -3,7 +3,7 @@
  *
  * Everything in this module is side-effect free (no DOM, no network, no
  * storage) so it can be unit-tested under Node with `node --test`.
- * The browser app (`js/app.js`) and the test-suite (`tests/`) both import
+ * The browser app (`app.js`) and the test-suite (`tests/`) both import
  * from here, which guarantees the score the UI shows is the score the
  * tests verify.
  */
@@ -230,6 +230,215 @@ export function filterCoins(coins, f) {
     if (cap !== 'all' && capBand(c.market_cap) !== cap) return false;
     return true;
   });
+}
+
+/* ------------------------------------------------------------------ *
+ * v3: score tiers, heatmap, presets, CSV, compare, snapshot delta
+ * ------------------------------------------------------------------ */
+
+/**
+ * Colour tier for a score: used for the score pill + mini bar.
+ * @param {number} score 0..100
+ * @returns {'hot'|'warm'|'cool'|'cold'}
+ */
+export function scoreTier(score) {
+  const s = typeof score === 'number' ? score : 0;
+  if (s >= 70) return 'hot';
+  if (s >= 50) return 'warm';
+  if (s >= 30) return 'cool';
+  return 'cold';
+}
+
+/**
+ * Map a % change to a heat intensity in -1..1 (log-ish compression via a
+ * fixed scale: ±40% saturates). Null/NaN → 0.
+ * @param {number|null|undefined} changePct
+ * @returns {number} -1..1
+ */
+export function heatIntensity(changePct) {
+  if (typeof changePct !== 'number' || Number.isNaN(changePct)) return 0;
+  return Math.max(-1, Math.min(1, changePct / 40));
+}
+
+/**
+ * Inline style colours for a heatmap cell given a % change.
+ * Green shades for gains, red for losses, neutral for ~0 / missing.
+ * @param {number|null|undefined} changePct
+ * @returns {{background:string, color:string}}
+ */
+export function heatStyle(changePct) {
+  const t = heatIntensity(changePct);
+  if (t === 0) return { background: 'rgba(147,160,189,0.14)', color: '#e8ecf6' };
+  const a = 0.18 + Math.abs(t) * 0.62; // alpha 0.18..0.80
+  if (t > 0) return { background: 'rgba(20,241,149,' + a.toFixed(3) + ')', color: t > 0.55 ? '#04150d' : '#e8ecf6' };
+  return { background: 'rgba(246,70,93,' + a.toFixed(3) + ')', color: t < -0.55 ? '#ffffff' : '#e8ecf6' };
+}
+
+/**
+ * Prepare heatmap cells from enriched coins: sorted by market cap desc,
+ * each with a flex `weight` (sqrt of its share of the largest cap, so area
+ * perception stays sane) and its heat intensity.
+ * @param {object[]} coins Enriched coins.
+ * @param {number} [limit] Max cells (default 60).
+ * @returns {Array<{id:string,name:string,symbol:string,image:(string|null),
+ *           market_cap:number, change7d:(number|null), score:number, weight:number}>}
+ */
+export function heatmapCells(coins, limit = 60) {
+  const list = (Array.isArray(coins) ? coins : [])
+    .filter((c) => c && typeof c.market_cap === 'number' && c.market_cap > 0)
+    .sort((a, b) => b.market_cap - a.market_cap)
+    .slice(0, limit);
+  if (!list.length) return [];
+  const max = list[0].market_cap;
+  return list.map((c) => ({
+    id: c.id,
+    name: c.name || '',
+    symbol: c.symbol || '',
+    image: c.image || null,
+    market_cap: c.market_cap,
+    change7d: typeof c.change7d === 'number' ? c.change7d : null,
+    score: typeof c.score === 'number' ? c.score : 0,
+    weight: Math.max(1, Math.round(Math.sqrt(c.market_cap / max) * 10))
+  }));
+}
+
+/**
+ * Screener presets. Each returns a filtered copy of the enriched set.
+ *  gems     — score ≥ 70 and micro/small cap band
+ *  momentum — 7d change > +30%
+ *  turnover — vol/mcap in the top quartile of the set
+ *  oversold — 7d change < −30% but score still mid-range (35..75)
+ * @param {object[]} coins Enriched coins.
+ * @param {string} preset 'gems'|'momentum'|'turnover'|'oversold'|'none'
+ * @returns {object[]}
+ */
+export function applyPreset(coins, preset) {
+  const list = Array.isArray(coins) ? coins : [];
+  switch (preset) {
+    case 'gems':
+      return list.filter((c) => c.score >= 70 &&
+        (capBand(c.market_cap) === 'micro' || capBand(c.market_cap) === 'small'));
+    case 'momentum':
+      return list.filter((c) => typeof c.change7d === 'number' && c.change7d > 30);
+    case 'turnover': {
+      const ratios = list.map((c) => c.volRatio || 0).sort((a, b) => a - b);
+      if (!ratios.length) return [];
+      const threshold = ratios[Math.floor(ratios.length * 0.75)];
+      return list.filter((c) => (c.volRatio || 0) >= threshold && (c.volRatio || 0) > 0);
+    }
+    case 'oversold':
+      return list.filter((c) => typeof c.change7d === 'number' && c.change7d < -30 &&
+        c.score >= 35 && c.score <= 75);
+    default:
+      return [...list];
+  }
+}
+
+/** Escape one CSV field (quote when it contains , " or a newline). */
+function csvField(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+/**
+ * Build a CSV export of enriched coins (the current radar view).
+ * @param {object[]} coins Enriched coins.
+ * @returns {string} CSV text with a header row.
+ */
+export function coinsToCsv(coins) {
+  const header = ['Rank', 'Token', 'Symbol', 'Radar Score', 'Price (USD)',
+    'Change 24h %', 'Change 7d %', 'Volume 24h (USD)', 'Market Cap (USD)', 'Vol/MCap'];
+  const num = (n, d) => (typeof n === 'number' ? n.toFixed(d) : '');
+  const rows = (Array.isArray(coins) ? coins : []).map((c, i) => [
+    i + 1, c.name || '', (c.symbol || '').toUpperCase(), c.score,
+    num(c.current_price, 8), num(c.change24, 2), num(c.change7d, 2),
+    num(c.total_volume, 2), num(c.market_cap, 2), num(c.volRatio, 4)
+  ].map(csvField).join(','));
+  return [header.join(','), ...rows].join('\n');
+}
+
+/**
+ * Normalise two market_chart price series onto a shared "% change from
+ * start" scale so they can be overlaid on one chart. The longer series is
+ * evenly down-sampled to the shorter one's length.
+ * @param {Array<[number, number]>} pricesA [ts, price] pairs.
+ * @param {Array<[number, number]>} pricesB
+ * @returns {{a:number[], b:number[], timestamps:number[]} | null}
+ *          Percent-change values (0 = start). Null when either series is unusable.
+ */
+export function normalizeSeries(pricesA, pricesB) {
+  const clean = (arr) => (Array.isArray(arr) ? arr : [])
+    .filter((p) => Array.isArray(p) && typeof p[1] === 'number' && p[1] > 0);
+  const a = clean(pricesA);
+  const b = clean(pricesB);
+  if (a.length < 2 || b.length < 2) return null;
+  const n = Math.min(a.length, b.length);
+  const sample = (arr) => {
+    const out = [];
+    for (let i = 0; i < n; i += 1) {
+      out.push(arr[Math.round((i / (n - 1)) * (arr.length - 1))]);
+    }
+    return out;
+  };
+  const sa = sample(a);
+  const sb = sample(b);
+  const pct = (series) => {
+    const base = series[0][1];
+    return series.map((p) => ((p[1] - base) / base) * 100);
+  };
+  return {
+    a: pct(sa),
+    b: pct(sb),
+    timestamps: sa.map((p) => p[0])
+  };
+}
+
+/**
+ * Position of a price inside a [low, high] range, 0..1 (for the 24h
+ * range bar). Returns null when inputs are unusable.
+ * @param {number} price @param {number} low @param {number} high
+ * @returns {number|null}
+ */
+export function rangePosition(price, low, high) {
+  if (typeof price !== 'number' || typeof low !== 'number' ||
+      typeof high !== 'number' || high <= low) return null;
+  return Math.min(1, Math.max(0, (price - low) / (high - low)));
+}
+
+/**
+ * Build a storable snapshot of the current radar scores.
+ * @param {object[]} coins Enriched coins.
+ * @returns {{ts:number, scores:Object<string, number>}}
+ */
+export function buildSnapshot(coins) {
+  const scores = {};
+  for (const c of Array.isArray(coins) ? coins : []) {
+    if (c && c.id) scores[c.id] = c.score;
+  }
+  return { ts: Date.now(), scores };
+}
+
+/**
+ * Compare current coins against a previous snapshot.
+ * @param {{scores:Object<string, number>}|null} prev Snapshot from buildSnapshot.
+ * @param {object[]} coins Enriched coins (current).
+ * @returns {Map<string, {delta:(number|null), isNew:boolean}>}
+ *          delta is null when there is no previous snapshot at all.
+ */
+export function snapshotDelta(prev, coins) {
+  const out = new Map();
+  const prevScores = prev && prev.scores ? prev.scores : null;
+  for (const c of Array.isArray(coins) ? coins : []) {
+    if (!c || !c.id) continue;
+    if (!prevScores) {
+      out.set(c.id, { delta: null, isNew: false });
+    } else if (Object.prototype.hasOwnProperty.call(prevScores, c.id)) {
+      out.set(c.id, { delta: c.score - prevScores[c.id], isNew: false });
+    } else {
+      out.set(c.id, { delta: null, isNew: true });
+    }
+  }
+  return out;
 }
 
 /**

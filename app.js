@@ -1,7 +1,7 @@
 /**
  * TailScope — browser app entry point.
  *
- * Wires the pure logic in `js/lib.js` and the API client in `js/api.js`
+ * Wires the pure logic in `lib.js` and the API client in `api.js`
  * to the DOM: the radar table/cards, the Long Tail Index strip, the
  * trending strip, the Solana DEX pools section, the token detail modal,
  * and the localStorage-backed watchlist.
@@ -10,21 +10,29 @@
  *   GET /coins/markets            radar set (category = Solana ecosystem / meme)
  *   GET /global                   header market stats
  *   GET /search/trending          trending strip
- *   GET /coins/{id}               detail modal
- *   GET /coins/{id}/market_chart  detail price chart (7d / 30d)
+ *   GET /coins/{id}               detail modal + compare tool
+ *   GET /coins/{id}/market_chart  detail chart (24h/7d/30d/90d) + compare overlay
  *   GET /onchain/networks/solana/trending_pools   DEX pools section
+ *
+ * v3 additions: token logos everywhere, heatmap view, screener presets,
+ * CSV export, snapshot deltas (score ▲/▼ + NEW badges vs the last visit,
+ * stored in localStorage), a two-token compare tool, and a detail modal
+ * with 24h range bar, ATH/ATL, supply stats and category tags.
  */
 
 import { apiGet, lastWasStale } from './api.js';
 import {
-  computeLongTailIndex, enrichCoin, escapeHtml, filterCoins,
-  fmtPct, fmtUSD, pctClass, sortCoins
+  applyPreset, buildSnapshot, coinsToCsv, computeLongTailIndex, enrichCoin,
+  escapeHtml, filterCoins, fmtPct, fmtUSD, heatStyle, heatmapCells,
+  normalizeSeries, pctClass, rangePosition, scoreTier, snapshotDelta,
+  sortCoins
 } from './lib.js';
 
 const TOP_N_EXCLUDED = 20;      // majors removed from the radar list
 const PER_PAGE = 250;           // one page covers the ecosystem list
 const AUTO_REFRESH_MS = 180000; // 3 minutes
 const WATCHLIST_KEY = 'tailscope:watchlist';
+const SNAPSHOT_KEY = 'tailscope:snapshot';
 
 /* ---------------- State ---------------- */
 
@@ -35,10 +43,13 @@ const state = {
   sortDir: -1,
   view: 'table',
   dataset: 'solana-ecosystem',
+  preset: 'none',
   watchlist: loadWatchlist(),
+  delta: new Map(),     // id -> {delta, isNew} vs the previous visit's snapshot
   loading: true,
   timer: null,
-  detail: { id: null, days: 7 }
+  detail: { id: null, days: 7 },
+  compare: { open: false }
 };
 
 /* ---------------- DOM ---------------- */
@@ -46,14 +57,77 @@ const state = {
 const els = {};
 [
   'searchInput', 'datasetSelect', 'moverFilter', 'capFilter', 'watchlistChk',
-  'refreshBtn', 'autoRefreshChk', 'viewTableBtn', 'viewCardsBtn', 'statusText',
+  'refreshBtn', 'autoRefreshChk', 'viewTableBtn', 'viewCardsBtn',
+  'viewHeatmapBtn', 'statusText',
   'lastUpdated', 'excludedNote', 'errorBanner', 'radarBody', 'cardsGrid',
-  'tableView', 'cardsView', 'tableEmpty', 'cardsEmpty', 'globalStats',
+  'tableView', 'cardsView', 'heatmapView', 'heatmapGrid', 'heatmapEmpty',
+  'tableEmpty', 'cardsEmpty', 'globalStats',
   'statMcap', 'statMcapChange', 'statVolume', 'indexStrip', 'idxCount',
   'idxMedian7d', 'idxGreen', 'idxMcap', 'idxVolume', 'trendingSection',
   'trendingStrip', 'trendingNote', 'poolsSection', 'poolsGrid',
-  'detailModal', 'detailContent', 'detailClose'
+  'detailModal', 'detailContent', 'detailClose',
+  'exportBtn', 'compareA', 'compareB', 'compareBtn',
+  'compareModal', 'compareContent', 'compareClose'
 ].forEach((id) => { els[id] = document.getElementById(id); });
+
+/* ---------------- Snapshot (score deltas vs last visit) ---------------- */
+
+function loadSnapshot() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || 'null');
+    return raw && raw.scores ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSnapshot() {
+  try {
+    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(buildSnapshot(state.coins)));
+  } catch { /* best-effort */ }
+}
+
+/** Small HTML badge for a token's score movement since the last visit. */
+function deltaBadge(coin) {
+  const d = state.delta.get(coin.id);
+  if (!d) return '';
+  if (d.isNew) return ' <span class="new-badge" title="New to the radar since your last visit">NEW</span>';
+  if (d.delta === null || d.delta === 0) return '';
+  const up = d.delta > 0;
+  return ' <span class="delta ' + (up ? 'up' : 'down') + '" title="Score change since your last visit">' +
+    (up ? '▲' : '▼') + Math.abs(d.delta) + '</span>';
+}
+
+/** Score pill (tier-coloured) + delta badge, shared by table/cards/heatmap. */
+function scorePill(coin) {
+  return '<span class="score-pill tier-' + scoreTier(coin.score) + '">' + coin.score + '</span>' +
+    deltaBadge(coin);
+}
+
+/* ---------------- Animated numbers ---------------- */
+
+const REDUCED_MOTION = typeof window !== 'undefined' && window.matchMedia &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/** Animate an element's numeric text from its current value to `to`. */
+function animateValue(el, to, format) {
+  if (!el || typeof to !== 'number' || Number.isNaN(to)) {
+    if (el) el.textContent = format(to);
+    return;
+  }
+  const from = typeof el._num === 'number' ? el._num : 0;
+  el._num = to;
+  if (REDUCED_MOTION || from === to) { el.textContent = format(to); return; }
+  const start = performance.now();
+  const dur = 600;
+  const step = (t) => {
+    const p = Math.min(1, (t - start) / dur);
+    const eased = 1 - Math.pow(1 - p, 3);
+    el.textContent = format(from + (to - from) * eased);
+    if (p < 1 && el._num === to) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
 
 /* ---------------- Watchlist (localStorage) ---------------- */
 
@@ -89,8 +163,8 @@ function starBtn(coin) {
 
 /* ---------------- Canvas drawing ---------------- */
 
-/** Draw a small sparkline into a canvas. */
-function drawSparkline(canvas, prices, positive) {
+/** Draw a small sparkline into a canvas. `glow` adds a soft shadow (top scorer). */
+function drawSparkline(canvas, prices, positive, glow) {
   if (!canvas || !prices || prices.length < 2) return;
   const w = canvas.width;
   const h = canvas.height;
@@ -101,6 +175,10 @@ function drawSparkline(canvas, prices, positive) {
   const range = max - min || 1;
   const pad = 2;
   ctx.clearRect(0, 0, w, h);
+  if (glow && !REDUCED_MOTION) {
+    ctx.shadowColor = positive ? 'rgba(20,241,149,0.85)' : 'rgba(246,70,93,0.85)';
+    ctx.shadowBlur = 7;
+  }
   ctx.beginPath();
   prices.forEach((p, i) => {
     const x = pad + (i / (prices.length - 1)) * (w - pad * 2);
@@ -108,8 +186,9 @@ function drawSparkline(canvas, prices, positive) {
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
   ctx.strokeStyle = positive ? '#2ebd85' : '#f6465d';
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = glow ? 2 : 1.5;
   ctx.stroke();
+  ctx.shadowBlur = 0;
   ctx.lineTo(w - pad, h);
   ctx.lineTo(pad, h);
   ctx.closePath();
@@ -193,31 +272,40 @@ function currentFilters() {
   };
 }
 
+/** The current filtered + preset-filtered + sorted view of the radar. */
+function currentView() {
+  const filtered = applyPreset(
+    filterCoins(state.coins, currentFilters()), state.preset
+  );
+  return sortCoins(filtered, state.sortKey, state.sortDir);
+}
+
 function render() {
   if (state.loading && state.coins.length === 0) {
     els.radarBody.innerHTML = skeletonRows();
     els.cardsGrid.innerHTML = skeletonCards();
+    els.heatmapGrid.innerHTML = '';
     return;
   }
-  const filtered = sortCoins(
-    filterCoins(state.coins, currentFilters()), state.sortKey, state.sortDir
-  );
+  const filtered = currentView();
+  const topScore = state.coins.reduce((m, c) => Math.max(m, c.score), 0);
 
   els.tableEmpty.hidden = filtered.length > 0;
   els.cardsEmpty.hidden = filtered.length > 0;
+  els.heatmapEmpty.hidden = filtered.length > 0;
 
-  els.radarBody.innerHTML = filtered.map((c) =>
-    '<tr data-open="' + escapeHtml(c.id) + '" title="Click for details">' +
+  els.radarBody.innerHTML = filtered.map((c, i) =>
+    '<tr data-open="' + escapeHtml(c.id) + '" title="Click for details" style="--i:' + Math.min(i, 24) + '">' +
       '<td>' + starBtn(c) + '</td>' +
-      '<td class="score-cell"><span class="score-value">' + c.score + '</span>' +
-        '<div class="score-bar"><div style="width:' + c.score + '%"></div></div></td>' +
+      '<td class="score-cell"><div class="score-line">' + scorePill(c) + '</div>' +
+        '<div class="score-bar tier-' + scoreTier(c.score) + '"><div style="width:' + c.score + '%"></div></div></td>' +
       '<td><div class="token-cell">' +
-        (c.image ? '<img src="' + escapeHtml(c.image) + '" alt="" loading="lazy">' : '') +
+        (c.image ? '<img class="token-logo" src="' + escapeHtml(c.image) + '" alt="" loading="lazy">' : '') +
         '<div><div class="token-name">' + escapeHtml(c.name) + '</div>' +
         '<div class="token-symbol">' + escapeHtml(c.symbol) + '</div></div></div></td>' +
       '<td class="num">' + fmtUSD(c.current_price) + '</td>' +
-      '<td class="num ' + pctClass(c.change24) + '">' + fmtPct(c.change24) + '</td>' +
-      '<td class="num ' + pctClass(c.change7d) + '">' + fmtPct(c.change7d) + '</td>' +
+      '<td class="num heat ' + pctClass(c.change24) + '">' + fmtPct(c.change24) + '</td>' +
+      '<td class="num heat ' + pctClass(c.change7d) + '">' + fmtPct(c.change7d) + '</td>' +
       '<td class="num">' + fmtUSD(c.total_volume, true) + '</td>' +
       '<td class="num">' + fmtUSD(c.market_cap, true) + '</td>' +
       '<td class="num">' + (c.volRatio ? c.volRatio.toFixed(3) : '—') + '</td>' +
@@ -225,14 +313,13 @@ function render() {
     '</tr>'
   ).join('');
 
-  els.cardsGrid.innerHTML = filtered.map((c) =>
-    '<article class="card" data-open="' + escapeHtml(c.id) + '" title="Click for details">' +
+  els.cardsGrid.innerHTML = filtered.map((c, i) =>
+    '<article class="card" data-open="' + escapeHtml(c.id) + '" title="Click for details" style="--i:' + Math.min(i, 24) + '">' +
       '<div class="card-head">' +
-        (c.image ? '<img src="' + escapeHtml(c.image) + '" alt="" loading="lazy">' : '') +
+        (c.image ? '<img class="token-logo" src="' + escapeHtml(c.image) + '" alt="" loading="lazy">' : '') +
         '<div><div class="token-name">' + escapeHtml(c.name) + '</div>' +
         '<div class="token-symbol">' + escapeHtml(c.symbol) + '</div></div>' +
-        '<span class="card-actions">' + starBtn(c) +
-        '<span class="score-badge" title="Under-the-Radar Score">' + c.score + '</span></span></div>' +
+        '<span class="card-actions">' + starBtn(c) + scorePill(c) + '</span></div>' +
       '<div class="card-price">' + fmtUSD(c.current_price) + '</div>' +
       sparkCanvas(c, 260, 56) +
       '<div class="card-row"><span>24h</span><b class="' + pctClass(c.change24) + '">' + fmtPct(c.change24) + '</b></div>' +
@@ -243,23 +330,59 @@ function render() {
     '</article>'
   ).join('');
 
+  // Heatmap: same filtered set, sized by market cap, coloured by 7d change.
+  els.heatmapGrid.innerHTML = heatmapCells(filtered).map((cell, i) => {
+    const hs = heatStyle(cell.change7d);
+    const coin = state.coins.find((c) => c.id === cell.id);
+    return '<button type="button" class="heat-cell" data-open="' + escapeHtml(cell.id) +
+      '" style="flex-grow:' + cell.weight + ';background:' + hs.background + ';color:' + hs.color +
+      ';--i:' + Math.min(i, 24) + '" title="' + escapeHtml(cell.name) + ' — score ' + cell.score + '">' +
+      (cell.image ? '<img class="token-logo sm" src="' + escapeHtml(cell.image) + '" alt="" loading="lazy">' : '') +
+      '<span class="heat-symbol">' + escapeHtml(cell.symbol) + '</span>' +
+      '<span class="heat-change">' + fmtPct(cell.change7d) + '</span>' +
+      (coin ? deltaBadge(coin) : '') +
+    '</button>';
+  }).join('');
+
   document.querySelectorAll('canvas[data-spark]').forEach((cv) => {
     const coin = state.coins[Number(cv.getAttribute('data-spark'))];
     if (coin && coin.sparkline_in_7d) {
-      drawSparkline(cv, coin.sparkline_in_7d.price, (coin.change7d || 0) >= 0);
+      drawSparkline(cv, coin.sparkline_in_7d.price, (coin.change7d || 0) >= 0,
+        coin.score === topScore && topScore > 0);
     }
   });
 
   els.statusText.textContent =
-    'Showing ' + filtered.length + ' of ' + state.coins.length + ' long-tail tokens';
+    'Showing ' + filtered.length + ' of ' + state.coins.length + ' long-tail tokens' +
+    (state.preset !== 'none' ? ' · preset active' : '');
+}
+
+function populateCompareSelects() {
+  const options = [...state.coins]
+    .sort((a, b) => b.score - a.score)
+    .map((c) => '<option value="' + escapeHtml(c.id) + '">' +
+      escapeHtml((c.symbol || '').toUpperCase()) + ' — ' + escapeHtml(c.name) +
+      ' (score ' + c.score + ')</option>').join('');
+  const prevA = els.compareA.value;
+  const prevB = els.compareB.value;
+  els.compareA.innerHTML = options;
+  els.compareB.innerHTML = options;
+  if (state.coins.length > 1) {
+    els.compareA.value = state.coins.some((c) => c.id === prevA) ? prevA : state.coins[0].id;
+    const fallbackB = [...state.coins].sort((a, b) => b.score - a.score)[1];
+    els.compareB.value = state.coins.some((c) => c.id === prevB) && prevB !== els.compareA.value
+      ? prevB : (fallbackB ? fallbackB.id : els.compareA.value);
+  }
 }
 
 function setView(view) {
   state.view = view;
   els.tableView.hidden = view !== 'table';
   els.cardsView.hidden = view !== 'cards';
+  els.heatmapView.hidden = view !== 'heatmap';
   els.viewTableBtn.classList.toggle('active', view === 'table');
   els.viewCardsBtn.classList.toggle('active', view === 'cards');
+  els.viewHeatmapBtn.classList.toggle('active', view === 'heatmap');
   render();
 }
 
@@ -268,12 +391,12 @@ function setView(view) {
 function renderIndex() {
   const idx = computeLongTailIndex(state.coins);
   if (!idx.count) { els.indexStrip.hidden = true; return; }
-  els.idxCount.textContent = String(idx.count);
-  els.idxMedian7d.textContent = fmtPct(idx.medianChange7d);
-  els.idxMedian7d.className = 'stat-value ' + pctClass(idx.medianChange7d);
-  els.idxGreen.textContent = idx.pctGreen7d == null ? '—' : idx.pctGreen7d.toFixed(0) + '%';
-  els.idxMcap.textContent = fmtUSD(idx.totalMarketCap, true);
-  els.idxVolume.textContent = fmtUSD(idx.totalVolume, true);
+  animateValue(els.idxCount, idx.count, (v) => String(Math.round(v)));
+  animateValue(els.idxMedian7d, idx.medianChange7d, fmtPct);
+  els.idxMedian7d.className = 'stat-value big ' + pctClass(idx.medianChange7d);
+  animateValue(els.idxGreen, idx.pctGreen7d, (v) => (v == null || Number.isNaN(v) ? '—' : v.toFixed(0) + '%'));
+  animateValue(els.idxMcap, idx.totalMarketCap, (v) => fmtUSD(v, true));
+  animateValue(els.idxVolume, idx.totalVolume, (v) => fmtUSD(v, true));
   els.indexStrip.hidden = false;
 }
 
@@ -366,6 +489,17 @@ async function openDetail(id) {
     const desc = stripTags(coin.description && coin.description.en);
     const homepage = coin.links && Array.isArray(coin.links.homepage)
       ? coin.links.homepage.find((u) => u) : null;
+    const explorer = coin.links && Array.isArray(coin.links.blockchain_site)
+      ? coin.links.blockchain_site.find((u) => u) : null;
+    const categories = Array.isArray(coin.categories)
+      ? coin.categories.filter(Boolean).slice(0, 8) : [];
+    const price = usd(md.current_price);
+    const low24 = usd(md.low_24h);
+    const high24 = usd(md.high_24h);
+    const pos = rangePosition(price, low24, high24);
+    const radarCoin = state.coins.find((c) => c.id === id);
+    const fmtSupply = (n) => (typeof n === 'number' && n > 0
+      ? n.toLocaleString('en-US', { maximumFractionDigits: 0 }) : '—');
     els.detailContent.innerHTML =
       '<div class="detail-head">' +
         (coin.image && coin.image.large
@@ -373,31 +507,52 @@ async function openDetail(id) {
         '<div><h2 id="detailName">' + escapeHtml(coin.name) + '</h2>' +
         '<div class="token-symbol">' + escapeHtml(coin.symbol) +
           (coin.market_cap_rank ? ' · Rank #' + coin.market_cap_rank : '') + '</div></div>' +
-        '<span class="detail-price">' + fmtUSD(usd(md.current_price)) + '</span>' +
+        (radarCoin ? '<span class="detail-score">' + scorePill(radarCoin) + '</span>' : '') +
+        '<span class="detail-price">' + fmtUSD(price) + '</span>' +
       '</div>' +
+      (categories.length
+        ? '<div class="tag-row">' + categories.map((cat) =>
+            '<span class="tag">' + escapeHtml(cat) + '</span>').join('') + '</div>'
+        : '') +
       '<div class="detail-changes">' +
         '<span>24h <b class="' + pctClass(md.price_change_percentage_24h) + '">' + fmtPct(md.price_change_percentage_24h) + '</b></span>' +
         '<span>7d <b class="' + pctClass(md.price_change_percentage_7d) + '">' + fmtPct(md.price_change_percentage_7d) + '</b></span>' +
         '<span>30d <b class="' + pctClass(md.price_change_percentage_30d) + '">' + fmtPct(md.price_change_percentage_30d) + '</b></span>' +
+        '<span>1y <b class="' + pctClass(md.price_change_percentage_1y) + '">' + fmtPct(md.price_change_percentage_1y) + '</b></span>' +
       '</div>' +
+      (pos !== null
+        ? '<div class="range-wrap"><div class="range-labels"><span>24h low ' + fmtUSD(low24) +
+          '</span><span>24h high ' + fmtUSD(high24) + '</span></div>' +
+          '<div class="range-bar"><div class="range-marker" style="left:' + (pos * 100).toFixed(1) +
+          '%" title="Current price"></div></div></div>'
+        : '') +
       '<div class="chart-head"><h3>Price chart</h3>' +
         '<div class="view-toggle" role="group" aria-label="Chart range">' +
+          '<button type="button" class="toggle-btn" data-days="1">24h</button>' +
           '<button type="button" class="toggle-btn active" data-days="7">7d</button>' +
           '<button type="button" class="toggle-btn" data-days="30">30d</button>' +
+          '<button type="button" class="toggle-btn" data-days="90">90d</button>' +
         '</div></div>' +
       '<canvas id="detailChart" width="720" height="240"></canvas>' +
       '<p class="chart-range" id="chartRange"></p>' +
       '<div class="detail-grid">' +
         '<div class="card-row"><span>Market cap</span><b>' + fmtUSD(usd(md.market_cap), true) + '</b></div>' +
+        '<div class="card-row"><span>Fully diluted valuation</span><b>' + fmtUSD(usd(md.fully_diluted_valuation), true) + '</b></div>' +
         '<div class="card-row"><span>Volume 24h</span><b>' + fmtUSD(usd(md.total_volume), true) + '</b></div>' +
+        '<div class="card-row"><span>Vol / MCap</span><b>' + (radarCoin ? radarCoin.volRatio.toFixed(3) : '—') + '</b></div>' +
         '<div class="card-row"><span>All-time high</span><b>' + fmtUSD(usd(md.ath)) + '</b></div>' +
         '<div class="card-row"><span>From ATH</span><b class="' + pctClass(usd(md.ath_change_percentage)) + '">' + fmtPct(usd(md.ath_change_percentage)) + '</b></div>' +
-        '<div class="card-row"><span>Circulating supply</span><b>' + (md.circulating_supply ? md.circulating_supply.toLocaleString('en-US', { maximumFractionDigits: 0 }) : '—') + '</b></div>' +
-        '<div class="card-row"><span>Total supply</span><b>' + (md.total_supply ? md.total_supply.toLocaleString('en-US', { maximumFractionDigits: 0 }) : '—') + '</b></div>' +
+        '<div class="card-row"><span>All-time low</span><b>' + fmtUSD(usd(md.atl)) + '</b></div>' +
+        '<div class="card-row"><span>From ATL</span><b class="' + pctClass(usd(md.atl_change_percentage)) + '">' + fmtPct(usd(md.atl_change_percentage)) + '</b></div>' +
+        '<div class="card-row"><span>Circulating supply</span><b>' + fmtSupply(md.circulating_supply) + '</b></div>' +
+        '<div class="card-row"><span>Total supply</span><b>' + fmtSupply(md.total_supply) + '</b></div>' +
+        '<div class="card-row"><span>Max supply</span><b>' + fmtSupply(md.max_supply) + '</b></div>' +
       '</div>' +
-      (desc ? '<p class="detail-desc">' + escapeHtml(desc.slice(0, 500)) + (desc.length > 500 ? '…' : '') + '</p>' : '') +
-      (homepage ? '<p><a href="' + escapeHtml(homepage) + '" target="_blank" rel="noopener">Official website ↗</a>' +
-        ' · <a href="https://www.coingecko.com/en/coins/' + escapeHtml(coin.id) + '" target="_blank" rel="noopener">View on CoinGecko ↗</a></p>' : '');
+      (desc ? '<p class="detail-desc">' + escapeHtml(desc.slice(0, 800)) + (desc.length > 800 ? '…' : '') + '</p>' : '') +
+      '<p class="detail-links">' +
+        (homepage ? '<a href="' + escapeHtml(homepage) + '" target="_blank" rel="noopener">Official website ↗</a>' : '') +
+        (explorer ? '<a href="' + escapeHtml(explorer) + '" target="_blank" rel="noopener">Explorer ↗</a>' : '') +
+        '<a href="https://www.coingecko.com/en/coins/' + escapeHtml(coin.id) + '" target="_blank" rel="noopener">View on CoinGecko ↗</a></p>';
     els.detailContent.querySelectorAll('[data-days]').forEach((btn) => {
       btn.addEventListener('click', () => {
         els.detailContent.querySelectorAll('[data-days]').forEach((b) =>
@@ -427,14 +582,164 @@ async function loadChart(id, days) {
     const values = json.prices.map((p) => p[1]);
     if (range && values.length) {
       range.textContent = 'Low ' + fmtUSD(Math.min(...values)) +
-        ' · High ' + fmtUSD(Math.max(...values)) + ' · ' + days + ' days, hourly/daily points by CoinGecko';
+        ' · High ' + fmtUSD(Math.max(...values)) + ' · ' +
+        (days === 1 ? 'last 24 hours' : days + ' days') + ', points by CoinGecko';
     }
   } catch {
     /* chart is decorative — detail data above still stands */
   }
 }
 
+/* ---------------- Compare tool ---------------- */
+
+function openCompareModal() {
+  els.compareModal.hidden = false;
+  document.body.style.overflow = 'hidden';
+  state.compare.open = true;
+}
+
+function closeCompareModal() {
+  els.compareModal.hidden = true;
+  document.body.style.overflow = '';
+  state.compare.open = false;
+}
+
+/** Draw two normalised (% change) series overlaid on one canvas. */
+function drawCompareChart(canvas, norm) {
+  if (!canvas || !norm) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const all = [...norm.a, ...norm.b];
+  const min = Math.min(0, ...all);
+  const max = Math.max(0, ...all);
+  const range = max - min || 1;
+  const padX = 8;
+  const padY = 12;
+  const X = (i, n) => padX + (i / (n - 1)) * (w - padX * 2);
+  const Y = (v) => padY + (1 - (v - min) / range) * (h - padY * 2);
+  ctx.clearRect(0, 0, w, h);
+  // gridlines + zero line
+  ctx.lineWidth = 1;
+  [min, 0, max].forEach((v) => {
+    ctx.strokeStyle = v === 0 ? 'rgba(232,236,246,0.4)' : 'rgba(147,160,189,0.16)';
+    ctx.beginPath();
+    ctx.moveTo(padX, Y(v));
+    ctx.lineTo(w - padX, Y(v));
+    ctx.stroke();
+  });
+  const line = (series, color) => {
+    ctx.beginPath();
+    series.forEach((v, i) => {
+      if (i === 0) ctx.moveTo(X(i, series.length), Y(v));
+      else ctx.lineTo(X(i, series.length), Y(v));
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  };
+  line(norm.a, '#9945ff');
+  line(norm.b, '#14f195');
+  ctx.fillStyle = '#93a0bd';
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillText(fmtPct(max), padX + 2, Y(max) + 11);
+  ctx.fillText(fmtPct(min), padX + 2, Y(min) - 3);
+}
+
+async function runCompare() {
+  const idA = els.compareA.value;
+  const idB = els.compareB.value;
+  if (!idA || !idB) return;
+  if (idA === idB) {
+    showError('Pick two different tokens to compare.');
+    return;
+  }
+  hideError();
+  openCompareModal();
+  els.compareContent.innerHTML = '<p class="loading">Loading comparison…</p>';
+  try {
+    const [coinA, coinB, chartA, chartB] = await Promise.all([
+      apiGet('/coins/' + encodeURIComponent(idA), {
+        localization: 'false', tickers: 'false', market_data: 'true',
+        community_data: 'false', developer_data: 'false', sparkline: 'false'
+      }),
+      apiGet('/coins/' + encodeURIComponent(idB), {
+        localization: 'false', tickers: 'false', market_data: 'true',
+        community_data: 'false', developer_data: 'false', sparkline: 'false'
+      }),
+      apiGet('/coins/' + encodeURIComponent(idA) + '/market_chart', { vs_currency: 'usd', days: '30' }),
+      apiGet('/coins/' + encodeURIComponent(idB) + '/market_chart', { vs_currency: 'usd', days: '30' })
+    ]);
+    if (!state.compare.open) return;
+    const usd = (coin, obj) => {
+      const md = coin.market_data || {};
+      const v = md[obj];
+      return v && typeof v.usd === 'number' ? v.usd : null;
+    };
+    const enriched = (id) => state.coins.find((c) => c.id === id);
+    const head = (coin, cls) =>
+      '<div class="compare-head ' + cls + '">' +
+        (coin.image && coin.image.large ? '<img src="' + escapeHtml(coin.image.large) + '" alt="">' : '') +
+        '<div><div class="token-name">' + escapeHtml(coin.name) + '</div>' +
+        '<div class="token-symbol">' + escapeHtml(coin.symbol) +
+          (coin.market_cap_rank ? ' · Rank #' + coin.market_cap_rank : '') + '</div></div>' +
+        (enriched(coin.id) ? scorePill(enriched(coin.id)) : '') +
+      '</div>';
+    const row = (label, va, vb) =>
+      '<tr><td>' + label + '</td><td class="num">' + va + '</td><td class="num">' + vb + '</td></tr>';
+    const pct = (coin, key) => {
+      const v = (coin.market_data || {})[key];
+      return '<span class="' + pctClass(v) + '">' + fmtPct(v) + '</span>';
+    };
+    els.compareContent.innerHTML =
+      '<h2 class="compare-title">⚖ Head to head</h2>' +
+      '<div class="compare-heads">' + head(coinA, 'side-a') + '<span class="vs big">vs</span>' + head(coinB, 'side-b') + '</div>' +
+      '<canvas id="compareChart" width="720" height="240"></canvas>' +
+      '<p class="chart-range">Normalised price change over 30 days (% from start = 0). ' +
+        '<span class="legend-a">■ ' + escapeHtml((coinA.symbol || '').toUpperCase()) + '</span> ' +
+        '<span class="legend-b">■ ' + escapeHtml((coinB.symbol || '').toUpperCase()) + '</span></p>' +
+      '<table class="compare-table"><tbody>' +
+        row('Price', fmtUSD(usd(coinA, 'current_price')), fmtUSD(usd(coinB, 'current_price'))) +
+        row('Change 24h', pct(coinA, 'price_change_percentage_24h'), pct(coinB, 'price_change_percentage_24h')) +
+        row('Change 7d', pct(coinA, 'price_change_percentage_7d'), pct(coinB, 'price_change_percentage_7d')) +
+        row('Change 30d', pct(coinA, 'price_change_percentage_30d'), pct(coinB, 'price_change_percentage_30d')) +
+        row('Market cap', fmtUSD(usd(coinA, 'market_cap'), true), fmtUSD(usd(coinB, 'market_cap'), true)) +
+        row('Volume 24h', fmtUSD(usd(coinA, 'total_volume'), true), fmtUSD(usd(coinB, 'total_volume'), true)) +
+        row('From ATH', pct(coinA, 'ath_change_percentage'), pct(coinB, 'ath_change_percentage')) +
+      '</tbody></table>';
+    const norm = normalizeSeries(
+      chartA && chartA.prices, chartB && chartB.prices
+    );
+    drawCompareChart(document.getElementById('compareChart'), norm);
+  } catch (err) {
+    if (!state.compare.open) return;
+    els.compareContent.innerHTML =
+      '<p class="loading">Could not load the comparison. ' + escapeHtml(err.message) + '</p>';
+  }
+}
+
+/* ---------------- CSV export ---------------- */
+
+function exportCsv() {
+  const view = currentView();
+  if (!view.length) return;
+  const blob = new Blob([coinsToCsv(view)], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'tailscope-' + state.dataset + '-' +
+    new Date().toISOString().slice(0, 10) + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 /* ---------------- Data loading ---------------- */
+
+let prevVisitSnapshot;      // undefined until first read; then object|null
+let snapshotAdvanced = false;
 
 function showError(msg) {
   els.errorBanner.textContent = msg;
@@ -448,11 +753,11 @@ async function loadGlobal() {
     const json = await apiGet('/global');
     const d = json && json.data;
     if (!d) return;
-    els.statMcap.textContent = fmtUSD(d.total_market_cap && d.total_market_cap.usd, true);
+    animateValue(els.statMcap, d.total_market_cap && d.total_market_cap.usd, (v) => fmtUSD(v, true));
     const chg = d.market_cap_change_percentage_24h_usd;
-    els.statMcapChange.textContent = fmtPct(chg);
+    animateValue(els.statMcapChange, chg, fmtPct);
     els.statMcapChange.className = 'stat-value ' + pctClass(chg);
-    els.statVolume.textContent = fmtUSD(d.total_volume && d.total_volume.usd, true);
+    animateValue(els.statVolume, d.total_volume && d.total_volume.usd, (v) => fmtUSD(v, true));
     els.globalStats.hidden = false;
   } catch { /* decorative — ignore */ }
 }
@@ -475,6 +780,16 @@ async function loadMarkets(force = false) {
     // Market-cap-descending order: the first TOP_N_EXCLUDED are the majors.
     const majors = coins.slice(0, TOP_N_EXCLUDED);
     state.coins = coins.slice(TOP_N_EXCLUDED).map(enrichCoin);
+    // Deltas are anchored to the snapshot left by the PREVIOUS visit for the
+    // whole session; the stored snapshot advances once, on this visit's
+    // first successful load, so the next visit compares against today.
+    if (prevVisitSnapshot === undefined) prevVisitSnapshot = loadSnapshot();
+    state.delta = snapshotDelta(prevVisitSnapshot, state.coins);
+    if (!snapshotAdvanced) {
+      saveSnapshot();
+      snapshotAdvanced = true;
+    }
+    populateCompareSelects();
     if (majors.length) {
       els.excludedNote.textContent =
         'Excluded top ' + majors.length + ' majors: ' +
@@ -530,12 +845,26 @@ els.watchlistChk.addEventListener('change', render);
 els.datasetSelect.addEventListener('change', () => {
   state.dataset = els.datasetSelect.value;
   state.coins = [];
+  prevVisitSnapshot = undefined;   // each dataset keeps its own delta baseline
+  snapshotAdvanced = false;
   refresh(false);
 });
 els.refreshBtn.addEventListener('click', () => refresh(true));
 els.autoRefreshChk.addEventListener('change', resetAutoRefresh);
 els.viewTableBtn.addEventListener('click', () => setView('table'));
 els.viewCardsBtn.addEventListener('click', () => setView('cards'));
+els.viewHeatmapBtn.addEventListener('click', () => setView('heatmap'));
+els.exportBtn.addEventListener('click', exportCsv);
+els.compareBtn.addEventListener('click', runCompare);
+
+document.querySelectorAll('.preset-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    state.preset = chip.getAttribute('data-preset') || 'none';
+    document.querySelectorAll('.preset-chip').forEach((c) =>
+      c.classList.toggle('active', c === chip));
+    render();
+  });
+});
 
 // Star toggles + detail opens (event delegation for both views + trending).
 document.addEventListener('click', (ev) => {
@@ -568,8 +897,14 @@ els.detailClose.addEventListener('click', closeModal);
 els.detailModal.addEventListener('click', (ev) => {
   if (ev.target === els.detailModal) closeModal();
 });
+els.compareClose.addEventListener('click', closeCompareModal);
+els.compareModal.addEventListener('click', (ev) => {
+  if (ev.target === els.compareModal) closeCompareModal();
+});
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && !els.detailModal.hidden) closeModal();
+  if (ev.key !== 'Escape') return;
+  if (!els.detailModal.hidden) closeModal();
+  if (!els.compareModal.hidden) closeCompareModal();
 });
 
 /* ---------------- Go ---------------- */
