@@ -25,7 +25,7 @@ import {
   applyPreset, buildSnapshot, coinsToCsv, computeLongTailIndex, enrichCoin,
   escapeHtml, filterCoins, fmtPct, fmtUSD, heatStyle, heatmapCells,
   normalizeSeries, pctClass, rangePosition, safeHttpUrl, scoreTier,
-  snapshotDelta, sortCoins
+  snapshotDelta, sortCoins, usdValue
 } from './lib.js';
 
 const TOP_N_EXCLUDED = 20;      // majors removed from the radar list
@@ -525,7 +525,9 @@ async function openDetail(id) {
     });
     if (state.detail.id !== id) return; // modal moved on / closed
     const md = coin.market_data || {};
-    const usd = (obj) => (obj && typeof obj.usd === 'number' ? obj.usd : null);
+    // market_data mixes currency maps ({usd: ...}) and plain numbers
+    // depending on the field — usdValue (lib.js) normalises both shapes.
+    const usd = usdValue;
     const desc = stripTags(coin.description && coin.description.en);
     // Links come from third-party API data: only http(s) URLs may become
     // hrefs, so a `javascript:`/`data:` value can never turn into a
@@ -558,10 +560,10 @@ async function openDetail(id) {
             '<span class="tag">' + escapeHtml(cat) + '</span>').join('') + '</div>'
         : '') +
       '<div class="detail-changes">' +
-        '<span>24h <b class="' + pctClass(md.price_change_percentage_24h) + '">' + fmtPct(md.price_change_percentage_24h) + '</b></span>' +
-        '<span>7d <b class="' + pctClass(md.price_change_percentage_7d) + '">' + fmtPct(md.price_change_percentage_7d) + '</b></span>' +
-        '<span>30d <b class="' + pctClass(md.price_change_percentage_30d) + '">' + fmtPct(md.price_change_percentage_30d) + '</b></span>' +
-        '<span>1y <b class="' + pctClass(md.price_change_percentage_1y) + '">' + fmtPct(md.price_change_percentage_1y) + '</b></span>' +
+        '<span>24h <b class="' + pctClass(usd(md.price_change_percentage_24h)) + '">' + fmtPct(usd(md.price_change_percentage_24h)) + '</b></span>' +
+        '<span>7d <b class="' + pctClass(usd(md.price_change_percentage_7d)) + '">' + fmtPct(usd(md.price_change_percentage_7d)) + '</b></span>' +
+        '<span>30d <b class="' + pctClass(usd(md.price_change_percentage_30d)) + '">' + fmtPct(usd(md.price_change_percentage_30d)) + '</b></span>' +
+        '<span>1y <b class="' + pctClass(usd(md.price_change_percentage_1y)) + '">' + fmtPct(usd(md.price_change_percentage_1y)) + '</b></span>' +
       '</div>' +
       (pos !== null
         ? '<div class="range-wrap"><div class="range-labels"><span>24h low ' + fmtUSD(low24) +
@@ -722,11 +724,7 @@ async function runCompare() {
     // Closed meanwhile — or closed and REOPENED for a different pair,
     // in which case this older result must not overwrite the newer one.
     if (!state.compare.open || seq !== compareSeq) return;
-    const usd = (coin, obj) => {
-      const md = coin.market_data || {};
-      const v = md[obj];
-      return v && typeof v.usd === 'number' ? v.usd : null;
-    };
+    const usd = (coin, obj) => usdValue((coin.market_data || {})[obj]);
     const enriched = (id) => state.coins.find((c) => c.id === id);
     const head = (coin, cls) =>
       '<div class="compare-head ' + cls + '">' +
@@ -739,7 +737,11 @@ async function runCompare() {
     const row = (label, va, vb) =>
       '<tr><td>' + label + '</td><td class="num">' + va + '</td><td class="num">' + vb + '</td></tr>';
     const pct = (coin, key) => {
-      const v = (coin.market_data || {})[key];
+      // market_data percentage fields are currency maps ({usd: ...}) in
+      // this response — ath_change_percentage included. Feeding the raw
+      // map into fmtPct threw "n.toFixed is not a function" and killed
+      // every comparison (v3.2 fix): extract the USD number first.
+      const v = usdValue((coin.market_data || {})[key]);
       return '<span class="' + pctClass(v) + '">' + fmtPct(v) + '</span>';
     };
     els.compareContent.innerHTML =

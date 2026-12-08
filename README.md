@@ -168,11 +168,15 @@ The only "secret" in the project is that one key, documented in `.env.example`
 ## ✅ Tests & CI
 
 ```bash
-node --test        # 58 unit tests: score, index, filters, formatting, plus
+node --test        # 69 unit tests: score, index, filters, formatting, plus
                    # heatmap prep, presets, CSV export, series normalisation,
                    # range position and snapshot deltas — plus the v3.1
                    # hardening suite (CSV formula-injection guard, URL
                    # validation, corrupt-cache and per-call stale handling)
+                   # and the v3.2 regression suite (currency-map market_data
+                   # fields — ath_change_percentage & friends — extracted via
+                   # usdValue before formatting; fmtPct/pctClass hardened
+                   # against non-number input)
 npm run check      # node --check over every JS file
 ```
 

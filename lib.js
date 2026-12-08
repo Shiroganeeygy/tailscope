@@ -135,6 +135,25 @@ export function computeLongTailIndex(coins) {
  * ------------------------------------------------------------------ */
 
 /**
+ * Extract a USD number from a CoinGecko value of either shape the API
+ * uses: a plain number, or a currency map (`{usd: number, eur: ...}`).
+ * In GET /coins/{id}, market_data mixes both — current_price / ath /
+ * ath_change_percentage are currency maps, while other fields may be
+ * plain numbers — so every market_data value must pass through here
+ * before it reaches a numeric formatter. Returns null when no finite
+ * USD number is available.
+ * @param {*} v
+ * @returns {number|null}
+ */
+export function usdValue(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (v && typeof v === 'object' && typeof v.usd === 'number') {
+    return Number.isFinite(v.usd) ? v.usd : null;
+  }
+  return null;
+}
+
+/**
  * Format a USD amount. Small prices get more decimals; `compact` uses
  * Intl compact notation ($1.23M). Null/NaN renders as an em dash.
  * @param {number|null|undefined} n
@@ -161,7 +180,10 @@ export function fmtUSD(n, compact) {
  * @returns {string}
  */
 export function fmtPct(n) {
-  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  // Hardened: anything that is not a finite number (including a raw
+  // CoinGecko currency map passed by mistake) renders as a dash instead
+  // of throwing on n.toFixed — the v3.2 compare crash.
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
   const sign = n > 0 ? '+' : '';
   return sign + n.toFixed(2) + '%';
 }
@@ -172,7 +194,9 @@ export function fmtPct(n) {
  * @returns {string}
  */
 export function pctClass(n) {
-  if (n === null || n === undefined || Number.isNaN(n)) return '';
+  // Hardened like fmtPct: a non-number (e.g. a raw currency map) gets no
+  // class instead of silently comparing as 'down'.
+  if (typeof n !== 'number' || Number.isNaN(n)) return '';
   return n >= 0 ? 'up' : 'down';
 }
 
