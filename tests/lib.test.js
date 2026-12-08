@@ -9,8 +9,11 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
-  capBand, clamp01, computeLongTailIndex, computeScore, enrichCoin,
-  escapeHtml, filterCoins, fmtPct, fmtUSD, median, pctClass, sortCoins
+  applyPreset, buildSnapshot, capBand, clamp01, coinsToCsv,
+  computeLongTailIndex, computeScore, enrichCoin, escapeHtml, filterCoins,
+  fmtPct, fmtUSD, heatIntensity, heatStyle, heatmapCells, median,
+  normalizeSeries, pctClass, rangePosition, scoreTier, snapshotDelta,
+  sortCoins
 } from '../lib.js';
 
 /** Build a markets-shaped coin fixture. */
@@ -231,5 +234,189 @@ describe('sortCoins', () => {
     const a = enrichCoin(coin({ id: 'a', price_change_percentage_24h_in_currency: null }));
     const b = enrichCoin(coin({ id: 'b', price_change_percentage_24h_in_currency: -99 }));
     assert.deepEqual(sortCoins([a, b], 'change24', -1).map((c) => c.id), ['b', 'a']);
+  });
+});
+
+describe('scoreTier', () => {
+  test('tier boundaries', () => {
+    assert.equal(scoreTier(100), 'hot');
+    assert.equal(scoreTier(70), 'hot');
+    assert.equal(scoreTier(69), 'warm');
+    assert.equal(scoreTier(50), 'warm');
+    assert.equal(scoreTier(49), 'cool');
+    assert.equal(scoreTier(30), 'cool');
+    assert.equal(scoreTier(29), 'cold');
+    assert.equal(scoreTier(0), 'cold');
+    assert.equal(scoreTier(null), 'cold');
+  });
+});
+
+describe('heatIntensity / heatStyle', () => {
+  test('intensity clamps to -1..1 and saturates at ±40%', () => {
+    assert.equal(heatIntensity(40), 1);
+    assert.equal(heatIntensity(400), 1);
+    assert.equal(heatIntensity(-40), -1);
+    assert.equal(heatIntensity(20), 0.5);
+    assert.equal(heatIntensity(0), 0);
+    assert.equal(heatIntensity(null), 0);
+    assert.equal(heatIntensity(NaN), 0);
+  });
+
+  test('style picks green for gains, red for losses, neutral for missing', () => {
+    assert.ok(heatStyle(25).background.includes('20,241,149'));
+    assert.ok(heatStyle(-25).background.includes('246,70,93'));
+    assert.ok(heatStyle(null).background.includes('147,160,189'));
+    assert.ok(heatStyle(0).background.includes('147,160,189'));
+  });
+});
+
+describe('heatmapCells', () => {
+  test('sorts by market cap desc, caps the limit, weights by sqrt share', () => {
+    const cells = heatmapCells([
+      enrichCoin(coin({ id: 'small', market_cap: 25_000_000 })),
+      enrichCoin(coin({ id: 'big', market_cap: 100_000_000 })),
+      enrichCoin(coin({ id: 'mid', market_cap: 64_000_000 }))
+    ]);
+    assert.deepEqual(cells.map((c) => c.id), ['big', 'mid', 'small']);
+    assert.equal(cells[0].weight, 10); // sqrt(1) * 10
+    assert.equal(cells[2].weight, 5);  // sqrt(0.25) * 10
+    assert.equal(heatmapCells([
+      enrichCoin(coin({ id: 'a', market_cap: 3 })), enrichCoin(coin({ id: 'b', market_cap: 2 })),
+      enrichCoin(coin({ id: 'c', market_cap: 1 }))
+    ], 2).length, 2);
+  });
+
+  test('drops coins without a positive market cap and handles junk', () => {
+    assert.deepEqual(heatmapCells([enrichCoin(coin({ market_cap: 0 })), null, {}]), []);
+    assert.deepEqual(heatmapCells(null), []);
+  });
+});
+
+describe('applyPreset', () => {
+  const set = [
+    enrichCoin(coin({ id: 'gem', market_cap: 5_000_000,
+      price_change_percentage_7d_in_currency: 100, total_volume: 3_200_000 })),
+    enrichCoin(coin({ id: 'bigscore', market_cap: 5_000_000_000,
+      price_change_percentage_7d_in_currency: 100, total_volume: 3_200_000 })),
+    enrichCoin(coin({ id: 'rocket', market_cap: 200_000_000,
+      price_change_percentage_7d_in_currency: 45, total_volume: 1_000_000 })),
+    enrichCoin(coin({ id: 'dumped', market_cap: 80_000_000,
+      price_change_percentage_7d_in_currency: -45, total_volume: 40_000_000 })),
+    enrichCoin(coin({ id: 'flat', market_cap: 300_000_000,
+      price_change_percentage_7d_in_currency: 2, total_volume: 100_000 }))
+  ];
+
+  test('gems: high score AND micro/small only', () => {
+    const ids = applyPreset(set, 'gems').map((c) => c.id);
+    assert.ok(ids.includes('gem'));
+    assert.ok(!ids.includes('bigscore')); // same score, but large cap
+  });
+
+  test('momentum: 7d change above +30%', () => {
+    assert.deepEqual(applyPreset(set, 'momentum').map((c) => c.id).sort(),
+      ['bigscore', 'gem', 'rocket']);
+  });
+
+  test('turnover: top quartile by vol/mcap, never zero-volume', () => {
+    const out = applyPreset(set, 'turnover');
+    assert.ok(out.length >= 1);
+    assert.ok(out.every((c) => c.volRatio > 0));
+    assert.ok(out.map((c) => c.id).includes('dumped')); // 8M/80M = 0.1, the max
+  });
+
+  test('oversold: deep red 7d but score still mid-range', () => {
+    const out = applyPreset(set, 'oversold').map((c) => c.id);
+    assert.ok(out.includes('dumped'));
+    assert.ok(!out.includes('flat'));
+  });
+
+  test('unknown preset returns a copy of everything', () => {
+    const out = applyPreset(set, 'none');
+    assert.equal(out.length, set.length);
+    assert.notEqual(out, set);
+  });
+});
+
+describe('coinsToCsv', () => {
+  test('header + rows, quoting, and numeric formatting', () => {
+    const csv = coinsToCsv([
+      enrichCoin(coin({ id: 'x', name: 'Weird, "Token"', symbol: 'wrd' }))
+    ]);
+    const lines = csv.split('\n');
+    assert.equal(lines.length, 2);
+    assert.ok(lines[0].startsWith('Rank,Token,Symbol,Radar Score'));
+    assert.ok(lines[1].includes('"Weird, ""Token"""'));
+    assert.ok(lines[1].includes('WRD'));
+  });
+
+  test('empty input yields just the header', () => {
+    assert.equal(coinsToCsv([]).split('\n').length, 1);
+    assert.equal(coinsToCsv(null).split('\n').length, 1);
+  });
+});
+
+describe('normalizeSeries', () => {
+  test('both series start at 0 and track % change', () => {
+    const out = normalizeSeries(
+      [[0, 100], [1, 110], [2, 121]],
+      [[0, 50], [1, 25], [2, 25]]
+    );
+    assert.deepEqual(out.a, [0, 10, 21]);
+    assert.deepEqual(out.b, [0, -50, -50]);
+    assert.deepEqual(out.timestamps, [0, 1, 2]);
+  });
+
+  test('down-samples the longer series to the shorter length', () => {
+    const long = Array.from({ length: 11 }, (_, i) => [i, 100 + i * 10]);
+    const short = [[0, 5], [1, 6], [2, 7]];
+    const out = normalizeSeries(long, short);
+    assert.equal(out.a.length, 3);
+    assert.equal(out.b.length, 3);
+    assert.equal(out.a[0], 0);
+    assert.equal(out.a[2], 100); // last point of the long series is kept
+  });
+
+  test('returns null for unusable input', () => {
+    assert.equal(normalizeSeries([], [[0, 1], [1, 2]]), null);
+    assert.equal(normalizeSeries([[0, 0], [1, 2]], [[0, 1], [1, 2]]), null);
+    assert.equal(normalizeSeries(null, null), null);
+    assert.equal(normalizeSeries([[0, 5]], [[0, 5], [1, 6]]), null);
+  });
+});
+
+describe('rangePosition', () => {
+  test('positions and clamps', () => {
+    assert.equal(rangePosition(15, 10, 20), 0.5);
+    assert.equal(rangePosition(5, 10, 20), 0);
+    assert.equal(rangePosition(25, 10, 20), 1);
+  });
+  test('null for degenerate ranges', () => {
+    assert.equal(rangePosition(10, 10, 10), null);
+    assert.equal(rangePosition(null, 1, 2), null);
+  });
+});
+
+describe('snapshot delta', () => {
+  test('buildSnapshot captures id → score', () => {
+    const snap = buildSnapshot([enrichCoin(coin({ id: 'a' })), enrichCoin(coin({ id: 'b' }))]);
+    assert.equal(typeof snap.ts, 'number');
+    assert.deepEqual(Object.keys(snap.scores).sort(), ['a', 'b']);
+  });
+
+  test('delta, new-token badge, and no-snapshot behaviour', () => {
+    const prev = { ts: 1, scores: { a: 50, gone: 10 } };
+    const now = [
+      enrichCoin(coin({ id: 'a', price_change_percentage_7d_in_currency: 100,
+        market_cap: 1_000_000, total_volume: 3_200_000 })), // score ≥ 90
+      enrichCoin(coin({ id: 'fresh' }))
+    ];
+    const d = snapshotDelta(prev, now);
+    assert.ok(d.get('a').delta >= 40);
+    assert.equal(d.get('a').isNew, false);
+    assert.equal(d.get('fresh').isNew, true);
+    assert.equal(d.get('fresh').delta, null);
+    const d0 = snapshotDelta(null, now);
+    assert.equal(d0.get('a').delta, null);
+    assert.equal(d0.get('a').isNew, false);
   });
 });
