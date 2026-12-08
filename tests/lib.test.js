@@ -12,8 +12,8 @@ import {
   applyPreset, buildSnapshot, capBand, clamp01, coinsToCsv,
   computeLongTailIndex, computeScore, enrichCoin, escapeHtml, filterCoins,
   fmtPct, fmtUSD, heatIntensity, heatStyle, heatmapCells, median,
-  normalizeSeries, pctClass, rangePosition, scoreTier, snapshotDelta,
-  sortCoins
+  normalizeSeries, pctClass, rangePosition, safeHttpUrl, scoreTier,
+  snapshotDelta, sortCoins
 } from '../lib.js';
 
 /** Build a markets-shaped coin fixture. */
@@ -418,5 +418,98 @@ describe('snapshot delta', () => {
     const d0 = snapshotDelta(null, now);
     assert.equal(d0.get('a').delta, null);
     assert.equal(d0.get('a').isNew, false);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * v3.1 hardening regression tests (bug-audit fixes)
+ * ------------------------------------------------------------------ */
+
+describe('escapeHtml (v3.1)', () => {
+  test('escapes single quotes too, for attribute safety', () => {
+    assert.equal(escapeHtml("a'b"), 'a&#39;b');
+    assert.equal(escapeHtml("' onmouseover='x"), '&#39; onmouseover=&#39;x');
+  });
+});
+
+describe('fmtUSD edge cases (v3.1)', () => {
+  test('negative amounts use the same digit rules as positives', () => {
+    assert.equal(fmtUSD(-5), '$-5.00');
+    assert.equal(fmtUSD(-0.5), '$-0.5000');
+    assert.equal(fmtUSD(-1234.5), '$-1,234.50');
+  });
+
+  test('non-finite values render as a dash, not "$∞"', () => {
+    assert.equal(fmtUSD(Infinity), '—');
+    assert.equal(fmtUSD(-Infinity), '—');
+  });
+});
+
+describe('sortCoins missing values (v3.1)', () => {
+  test('null changes sort last when ASCENDING too', () => {
+    const a = enrichCoin(coin({ id: 'a', price_change_percentage_24h_in_currency: null }));
+    const b = enrichCoin(coin({ id: 'b', price_change_percentage_24h_in_currency: -99 }));
+    assert.deepEqual(sortCoins([a, b], 'change24', 1).map((c) => c.id), ['b', 'a']);
+  });
+
+  test('missing market caps sort last in both directions', () => {
+    const a = enrichCoin(coin({ id: 'a', market_cap: null }));
+    const b = enrichCoin(coin({ id: 'b', market_cap: 5 }));
+    assert.deepEqual(sortCoins([a, b], 'market_cap', -1).map((c) => c.id), ['b', 'a']);
+    assert.deepEqual(sortCoins([a, b], 'market_cap', 1).map((c) => c.id), ['b', 'a']);
+  });
+});
+
+describe('coinsToCsv formula injection (v3.1)', () => {
+  test('formula-like token names are neutralised with a leading quote', () => {
+    const row1 = coinsToCsv([enrichCoin(coin({ id: 'e1', name: '=2+5', symbol: 'EVL' }))]).split('\n')[1];
+    assert.ok(row1.includes("'=2+5"), row1);
+    const row2 = coinsToCsv([enrichCoin(coin({ id: 'e2', name: '-cmd', symbol: 'EVL' }))]).split('\n')[1];
+    assert.ok(row2.includes("'-cmd"), row2);
+    const row3 = coinsToCsv([enrichCoin(coin({ id: 'e3', name: '@SUM(A1:A9)', symbol: 'EVL' }))]).split('\n')[1];
+    assert.ok(row3.includes("'@SUM(A1:A9)"), row3);
+    const row4 = coinsToCsv([enrichCoin(coin({ id: 'e4', name: '+2+5', symbol: 'EVL' }))]).split('\n')[1];
+    assert.ok(row4.includes("'+2+5"), row4);
+  });
+
+  test('plain negative numbers are NOT quote-prefixed', () => {
+    const row = coinsToCsv([enrichCoin(coin({
+      id: 'n', price_change_percentage_24h_in_currency: -12.34
+    }))]).split('\n')[1];
+    assert.ok(row.includes(',-12.34,'), row);
+    assert.ok(!row.includes("'-12.34"), row);
+  });
+});
+
+describe('snapshot hardening (v3.1)', () => {
+  test('non-numeric stored scores are treated as "new", never NaN deltas', () => {
+    const now = [enrichCoin(coin({ id: 'a' }))];
+    const d1 = snapshotDelta({ ts: 1, scores: { a: 'high' } }, now);
+    assert.equal(d1.get('a').isNew, true);
+    assert.equal(d1.get('a').delta, null);
+    const d2 = snapshotDelta({ ts: 1, scores: { a: NaN } }, now);
+    assert.equal(d2.get('a').isNew, true);
+    assert.equal(d2.get('a').delta, null);
+  });
+
+  test('buildSnapshot only stores numeric scores', () => {
+    const snap = buildSnapshot([{ id: 'a', score: 42 }, { id: 'b' }, { id: 'c', score: 'x' }]);
+    assert.deepEqual(snap.scores, { a: 42 });
+  });
+});
+
+describe('safeHttpUrl (v3.1)', () => {
+  test('accepts http/https and rejects scriptable or junk URLs', () => {
+    assert.equal(safeHttpUrl('https://example.com/x'), 'https://example.com/x');
+    assert.ok(safeHttpUrl('http://example.com').startsWith('http://'));
+    assert.equal(safeHttpUrl('javascript:alert(1)'), null);
+    assert.equal(safeHttpUrl('data:text/html,<script>1</script>'), null);
+    assert.equal(safeHttpUrl('//evil.example/x'), null);
+    assert.equal(safeHttpUrl('not a url'), null);
+    assert.equal(safeHttpUrl(''), null);
+    assert.equal(safeHttpUrl('   '), null);
+    assert.equal(safeHttpUrl(null), null);
+    assert.equal(safeHttpUrl(undefined), null);
+    assert.equal(safeHttpUrl(42), null);
   });
 });
