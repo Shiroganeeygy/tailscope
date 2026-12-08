@@ -154,6 +154,19 @@ export function usdValue(v) {
 }
 
 /**
+ * Fraction digits for a sub-cent amount (|n| in (0, 0.01)): enough to
+ * show ~4 significant digits. A fixed 8 decimals rounded REAL long-tail
+ * prices to zero — the captured markets fixtures contain live coins at
+ * 3.1e-12 USD (copper), 2.1e-10 (baby-doge-coin), 4.7e-9 (guacamole)…
+ * which all rendered as "$0.00000000" (v3.3 fix).
+ * @param {number} abs Absolute value in (0, 0.01).
+ * @returns {number} Fraction digit count, 8..20.
+ */
+function subCentDigits(abs) {
+  return Math.min(20, Math.max(8, Math.ceil(-Math.log10(abs)) + 3));
+}
+
+/**
  * Format a USD amount. Small prices get more decimals; `compact` uses
  * Intl compact notation ($1.23M). Null/NaN renders as an em dash.
  * @param {number|null|undefined} n
@@ -168,7 +181,11 @@ export function fmtUSD(n, compact) {
     }).format(n);
   }
   const abs = Math.abs(n);
-  const digits = abs >= 1 ? 2 : abs >= 0.01 ? 4 : 8;
+  let digits;
+  if (abs >= 1) digits = 2;
+  else if (abs >= 0.01) digits = 4;
+  else if (abs > 0) digits = subCentDigits(abs);
+  else digits = 8;
   return '$' + n.toLocaleString('en-US', {
     minimumFractionDigits: digits, maximumFractionDigits: digits
   });
@@ -400,9 +417,16 @@ export function coinsToCsv(coins) {
   const header = ['Rank', 'Token', 'Symbol', 'Radar Score', 'Price (USD)',
     'Change 24h %', 'Change 7d %', 'Volume 24h (USD)', 'Market Cap (USD)', 'Vol/MCap'];
   const num = (n, d) => (typeof n === 'number' ? n.toFixed(d) : '');
+  // Sub-cent prices need the same significant-digit treatment as fmtUSD:
+  // toFixed(8) exported real micro prices (down to 3.1e-12) as 0.00000000.
+  const price = (n) => {
+    if (typeof n !== 'number') return '';
+    const abs = Math.abs(n);
+    return abs > 0 && abs < 0.01 ? n.toFixed(subCentDigits(abs)) : n.toFixed(8);
+  };
   const rows = (Array.isArray(coins) ? coins : []).map((c, i) => [
     i + 1, c.name || '', (c.symbol || '').toUpperCase(), c.score,
-    num(c.current_price, 8), num(c.change24, 2), num(c.change7d, 2),
+    price(c.current_price), num(c.change24, 2), num(c.change7d, 2),
     num(c.total_volume, 2), num(c.market_cap, 2), num(c.volRatio, 4)
   ].map(csvField).join(','));
   return [header.join(','), ...rows].join('\n');

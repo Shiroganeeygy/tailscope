@@ -3,9 +3,9 @@
   "name": "tailscope",
   "private": true,
   "scripts": {
-    "check": "node --check lib.js && node --check api.js && node --check app.js && node --check config.example.js && node --check tests/lib.test.js && node --check tests/api.test.js",
+    "check": "node --check lib.js && node --check api.js && node --check app.js && node --check config.example.js && node --check tests/lib.test.js && node --check tests/api.test.js && node --check tests/realdata.test.js",
     "test": "node --test"
   },
   "type": "module",
-  "version": "3.2.0"
+  "version": "3.3.0"
 }
