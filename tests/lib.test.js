@@ -13,7 +13,7 @@ import {
   computeLongTailIndex, computeScore, enrichCoin, escapeHtml, filterCoins,
   fmtPct, fmtUSD, heatIntensity, heatStyle, heatmapCells, median,
   normalizeSeries, pctClass, rangePosition, safeHttpUrl, scoreTier,
-  snapshotDelta, sortCoins
+  snapshotDelta, sortCoins, usdValue
 } from '../lib.js';
 
 /** Build a markets-shaped coin fixture. */
@@ -511,5 +511,127 @@ describe('safeHttpUrl (v3.1)', () => {
     assert.equal(safeHttpUrl(null), null);
     assert.equal(safeHttpUrl(undefined), null);
     assert.equal(safeHttpUrl(42), null);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * v3.2 regression: CoinGecko /coins/{id} market_data map-shaped fields.
+ * Probed real payload: ath_change_percentage / atl_change_percentage are
+ * currency maps ({usd: -83.2, ...}), NOT numbers. Compare's pct() helper
+ * fed the raw value into fmtPct() -> "n.toFixed is not a function" and
+ * the whole comparison failed for every pair.
+ * ------------------------------------------------------------------ */
+
+/** Real-shaped GET /coins/{id} market_data fixture (values probed live). */
+function coinDetailMd(overrides = {}) {
+  return {
+    current_price: { usd: 0.0569, eur: 0.049 },
+    market_cap: { usd: 5_700_000_000 },
+    total_volume: { usd: 210_000_000 },
+    ath: { usd: 0.34 },
+    ath_change_percentage: { usd: -83.2, eur: -83.1 },
+    atl: { usd: 0.011 },
+    atl_change_percentage: { usd: 417.3, eur: 415.0 },
+    price_change_percentage_24h: { usd: 4.0 },
+    price_change_percentage_7d: { usd: 95.16 },
+    price_change_percentage_30d: { usd: -12.5 },
+    price_change_percentage_1y: { usd: 210.4 },
+    ...overrides
+  };
+}
+
+describe('usdValue (v3.2)', () => {
+  test('extracts .usd from a currency map', () => {
+    assert.equal(usdValue({ usd: -83.2, eur: -83.1 }), -83.2);
+    assert.equal(usdValue({ usd: 0 }), 0);
+  });
+
+  test('passes a plain finite number through unchanged', () => {
+    assert.equal(usdValue(4.25), 4.25);
+    assert.equal(usdValue(-50), -50);
+    assert.equal(usdValue(0), 0);
+  });
+
+  test('returns null for missing or unusable values', () => {
+    assert.equal(usdValue(null), null);
+    assert.equal(usdValue(undefined), null);
+    assert.equal(usdValue({}), null);
+    assert.equal(usdValue({ eur: 1.5 }), null);
+    assert.equal(usdValue({ usd: 'x' }), null);
+    assert.equal(usdValue('12.3'), null);
+    assert.equal(usdValue(NaN), null);
+    assert.equal(usdValue(Infinity), null);
+    assert.equal(usdValue({ usd: Infinity }), null);
+  });
+});
+
+describe('compare From ATH path with real payload shape (v3.2 regression)', () => {
+  test('renders a percentage instead of throwing (the production crash)', () => {
+    const md = coinDetailMd();
+    // The exact composition the fixed compare pct() helper uses.
+    const v = usdValue(md.ath_change_percentage);
+    assert.equal(fmtPct(v), '-83.20%');
+    assert.equal(pctClass(v), 'down');
+  });
+
+  test('From ATL renders through the same extraction', () => {
+    const md = coinDetailMd();
+    const v = usdValue(md.atl_change_percentage);
+    assert.equal(fmtPct(v), '+417.30%');
+    assert.equal(pctClass(v), 'up');
+  });
+
+  test('compare change rows render for map-shaped AND plain-number fields', () => {
+    const md = coinDetailMd();
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_24h)), '+4.00%');
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_7d)), '+95.16%');
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_30d)), '-12.50%');
+    // Same helper must stay correct if the API returns plain numbers.
+    const mdNum = coinDetailMd({
+      price_change_percentage_24h: 4.0,
+      ath_change_percentage: -83.2
+    });
+    assert.equal(fmtPct(usdValue(mdNum.price_change_percentage_24h)), '+4.00%');
+    assert.equal(fmtPct(usdValue(mdNum.ath_change_percentage)), '-83.20%');
+  });
+
+  test('a coin missing market_data degrades to dashes, never a throw', () => {
+    const md = {};
+    assert.equal(fmtPct(usdValue(md.ath_change_percentage)), '—');
+    assert.equal(pctClass(usdValue(md.ath_change_percentage)), '');
+  });
+});
+
+describe('detail-modal change strip with map-shaped fields (v3.2 regression)', () => {
+  test('24h/7d/30d/1y all render through the extraction', () => {
+    const md = coinDetailMd();
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_24h)), '+4.00%');
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_7d)), '+95.16%');
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_30d)), '-12.50%');
+    assert.equal(fmtPct(usdValue(md.price_change_percentage_1y)), '+210.40%');
+    assert.equal(pctClass(usdValue(md.price_change_percentage_30d)), 'down');
+  });
+});
+
+describe('fmtPct / pctClass hardening (v3.2)', () => {
+  test('fmtPct returns — for non-number input instead of throwing', () => {
+    assert.equal(fmtPct({ usd: 5 }), '—');
+    assert.equal(fmtPct({}), '—');
+    assert.equal(fmtPct('5'), '—');
+    assert.equal(fmtPct(true), '—');
+    assert.equal(fmtPct([]), '—');
+  });
+
+  test('fmtPct returns — for non-finite numbers', () => {
+    assert.equal(fmtPct(Infinity), '—');
+    assert.equal(fmtPct(-Infinity), '—');
+    assert.equal(fmtPct(NaN), '—');
+  });
+
+  test('pctClass returns empty class for non-number input', () => {
+    assert.equal(pctClass({ usd: -5 }), '');
+    assert.equal(pctClass({ usd: 5 }), '');
+    assert.equal(pctClass('x'), '');
+    assert.equal(pctClass(undefined), '');
   });
 });
