@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Syntax-check all JavaScript
+        run: |
+          node --check config.example.js
+          for f in *.js tests/*.js; do
+            echo "checking $f"
+            node --check "$f"
+          done
+
+      - name: Run unit tests
+        run: node --test
