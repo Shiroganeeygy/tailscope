@@ -1,0 +1,1 @@
+{"description":"TailScope — a long-tail radar for Solana ecosystem tokens, powered by the CoinGecko API.","name":"tailscope","private":true,"scripts":{"check":"node --check lib.js && node --check api.js && node --check app.js && node --check config.example.js","test":"node --test"},"type":"module","version":"2.0.0"}

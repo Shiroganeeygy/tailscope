@@ -27,8 +27,28 @@
 
 <main class="wrap">
 
+  <section class="index-strip" id="indexStrip" hidden aria-label="Long Tail Index">
+    <h2 class="strip-title">Long Tail Index <span class="strip-sub">aggregated from the radar set below</span></h2>
+    <div class="index-stats">
+      <div class="stat"><span class="stat-label">Tokens tracked</span><span class="stat-value" id="idxCount">—</span></div>
+      <div class="stat"><span class="stat-label">Median 7d change</span><span class="stat-value" id="idxMedian7d">—</span></div>
+      <div class="stat"><span class="stat-label">Tokens green (7d)</span><span class="stat-value" id="idxGreen">—</span></div>
+      <div class="stat"><span class="stat-label">Long-tail market cap</span><span class="stat-value" id="idxMcap">—</span></div>
+      <div class="stat"><span class="stat-label">Long-tail volume 24h</span><span class="stat-value" id="idxVolume">—</span></div>
+    </div>
+  </section>
+
+  <section class="trending" id="trendingSection" hidden aria-label="Trending coins">
+    <h2 class="strip-title">🔥 Trending on CoinGecko <span class="strip-sub" id="trendingNote"></span></h2>
+    <div class="trending-strip" id="trendingStrip"></div>
+  </section>
+
   <section class="controls" aria-label="Controls">
     <input type="search" id="searchInput" placeholder="Search name or symbol…" aria-label="Search tokens">
+    <select id="datasetSelect" aria-label="Dataset">
+      <option value="solana-ecosystem">Solana Ecosystem</option>
+      <option value="solana-meme-coins">Solana Meme Coins</option>
+    </select>
     <select id="moverFilter" aria-label="Filter by price movement">
       <option value="all">All movers</option>
       <option value="gainers24">Gainers (24h)</option>
@@ -43,6 +63,7 @@
       <option value="mid">Mid $100M – $1B</option>
       <option value="large">Large &gt; $1B</option>
     </select>
+    <label class="watch-toggle"><input type="checkbox" id="watchlistChk"> ★ Watchlist only</label>
     <div class="view-toggle" role="group" aria-label="View mode">
       <button id="viewTableBtn" class="toggle-btn active" type="button">Table</button>
       <button id="viewCardsBtn" class="toggle-btn" type="button">Cards</button>
@@ -58,13 +79,13 @@
   <p class="excluded-note" id="excludedNote" hidden></p>
 
   <div class="error-banner" id="errorBanner" hidden></div>
-  <div class="loading" id="loadingIndicator">Fetching the long tail from CoinGecko…</div>
 
   <section id="tableView">
     <div class="table-scroll">
       <table id="radarTable">
         <thead>
           <tr>
+            <th class="star-col" title="Watchlist">★</th>
             <th data-sort="score" class="sortable sorted-desc">Radar Score</th>
             <th data-sort="name" class="sortable">Token</th>
             <th data-sort="current_price" class="sortable num">Price</th>
@@ -87,10 +108,16 @@
     <p class="empty-note" id="cardsEmpty" hidden>No tokens match the current filters.</p>
   </section>
 
+  <section class="pools" id="poolsSection" hidden aria-label="Trending Solana DEX pools">
+    <h2 class="strip-title">🌊 Solana DEX Pools <span class="strip-sub">trending on-chain via the CoinGecko Onchain API</span></h2>
+    <div class="pools-grid" id="poolsGrid"></div>
+  </section>
+
   <section class="methodology" id="methodology">
     <h2>How the Under-the-Radar Score works</h2>
     <p>Every token gets a score from <strong>0 to 100</strong>. The formula is deliberately simple and
-    fully transparent — the same calculation runs in <code>app.js</code> (<code>computeScore</code>):</p>
+    fully transparent — the same calculation runs in <code>js/lib.js</code> (<code>computeScore</code>)
+    and is covered by the unit tests in <code>tests/</code>:</p>
     <ul>
       <li><strong>7d momentum — 40%</strong>: the 7-day price change, clamped to the range
       −50% … +100% and mapped linearly to 0–1. Steady climbers score higher than flat or falling tokens.</li>
@@ -101,7 +128,8 @@
     </ul>
     <p>Fixed input ranges (not per-refresh normalisation) are used, so a token's score is comparable
     across refreshes. Missing data points count as neutral/zero rather than being hidden.
-    This is a discovery tool, <em>not</em> financial advice.</p>
+    Click any token for a full detail view with a price chart. This is a discovery tool,
+    <em>not</em> financial advice.</p>
   </section>
 
 </main>
@@ -113,9 +141,18 @@
   </div>
 </footer>
 
+<div class="modal-backdrop" id="detailModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="detailName">
+    <button class="modal-close" id="detailClose" type="button" aria-label="Close details">×</button>
+    <div id="detailContent">
+      <p class="loading">Loading token details…</p>
+    </div>
+  </div>
+</div>
+
 <!-- Optional local config: copy config.example.js to config.js and paste your own key.
      config.js is gitignored; if it is absent the app uses the public (rate-limited) API. -->
 <script src="config.js"></script>
-<script src="app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>
