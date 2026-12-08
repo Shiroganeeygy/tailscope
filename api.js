@@ -8,8 +8,9 @@
  *    so manual refreshes and re-renders don't burn API credits.
  *  - Retry HTTP 429 (rate limit) with exponential backoff.
  *  - If the network ultimately fails but a stale cache entry exists,
- *    return the stale data and flag it via {@link lastWasStale} so the UI
- *    can tell the user the data may be out of date.
+ *    return the stale data and flag it (per call via
+ *    {@link apiGetWithMeta}, or via {@link lastWasStale}) so the UI can
+ *    tell the user the data may be out of date.
  *
  * NEVER hardcode a real API key in this file.
  */
@@ -22,7 +23,12 @@ const BACKOFF_MS = [1000, 2500, 6000]; // delays between 429 retries
 
 let staleFlag = false;
 
-/** True when the most recent apiGet() call served stale cache data. */
+/**
+ * True when the most recent request served stale cache data. NOTE: this
+ * is a single shared flag — with concurrent requests it reflects
+ * whichever request resolved last, not necessarily yours. Prefer
+ * {@link apiGetWithMeta} when the distinction matters.
+ */
 export function lastWasStale() {
   return staleFlag;
 }
@@ -55,7 +61,10 @@ function cacheRead(key) {
     const raw = localStorage.getItem(key);
     if (!raw) return null;
     const entry = JSON.parse(raw);
-    if (!entry || typeof entry.ts !== 'number') return null;
+    // An entry without a `data` field is corrupt (partial write, hand
+    // edit, older format) — ignore it instead of returning undefined
+    // to callers as if it were a payload.
+    if (!entry || typeof entry.ts !== 'number' || !('data' in entry)) return null;
     return entry;
   } catch {
     return null; // storage unavailable (private mode, quota, …)
@@ -73,21 +82,21 @@ function cacheWrite(key, data) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * GET a CoinGecko endpoint with caching and 429 backoff.
- * @param {string} path e.g. '/coins/markets'
- * @param {Object<string,string>} [params] Query parameters.
- * @param {{ttl?:number, force?:boolean}} [opts] ttl = cache freshness window
- *        in ms; force = bypass a fresh cache entry.
- * @returns {Promise<any>} Parsed JSON.
+ * Core request implementation. Resolves to `{ data, stale }` where
+ * `stale` says whether THIS call served an out-of-date cache entry
+ * after the network failed. Reporting staleness per call (instead of
+ * only through the shared {@link lastWasStale} flag) matters because
+ * the app fires several requests concurrently — a shared flag gets
+ * overwritten by whichever request happens to run last.
+ * @returns {Promise<{data:any, stale:boolean}>}
  */
-export async function apiGet(path, params = {}, opts = {}) {
+async function request(path, params, opts) {
   const ttl = typeof opts.ttl === 'number' ? opts.ttl : DEFAULT_TTL_MS;
   const key = cacheKey(path, params);
   const cached = cacheRead(key);
-  staleFlag = false;
 
   if (!opts.force && cached && Date.now() - cached.ts < ttl) {
-    return cached.data;
+    return { data: cached.data, stale: false };
   }
 
   const conf = apiConfig();
@@ -111,7 +120,7 @@ export async function apiGet(path, params = {}, opts = {}) {
       }
       const data = await res.json();
       cacheWrite(key, data);
-      return data;
+      return { data, stale: false };
     } catch (err) {
       lastError = err;
       break; // network/parse errors are not retried; stale fallback below
@@ -120,8 +129,37 @@ export async function apiGet(path, params = {}, opts = {}) {
 
   // Graceful degradation: serve stale cache rather than nothing.
   if (cached) {
-    staleFlag = true;
-    return cached.data;
+    return { data: cached.data, stale: true };
   }
   throw lastError || new Error('CoinGecko API request failed.');
+}
+
+/**
+ * GET a CoinGecko endpoint with caching and 429 backoff.
+ * @param {string} path e.g. '/coins/markets'
+ * @param {Object<string,string>} [params] Query parameters.
+ * @param {{ttl?:number, force?:boolean}} [opts] ttl = cache freshness window
+ *        in ms; force = bypass a fresh cache entry.
+ * @returns {Promise<any>} Parsed JSON.
+ */
+export async function apiGet(path, params = {}, opts = {}) {
+  staleFlag = false;
+  const { data, stale } = await request(path, params, opts);
+  staleFlag = stale;
+  return data;
+}
+
+/**
+ * Like {@link apiGet}, but resolves to `{ data, stale }` so the caller
+ * knows whether its own response was served from stale cache — safe to
+ * use while other requests are in flight.
+ * @param {string} path
+ * @param {Object<string,string>} [params]
+ * @param {{ttl?:number, force?:boolean}} [opts]
+ * @returns {Promise<{data:any, stale:boolean}>}
+ */
+export async function apiGetWithMeta(path, params = {}, opts = {}) {
+  const result = await request(path, params, opts);
+  staleFlag = result.stale;
+  return result;
 }

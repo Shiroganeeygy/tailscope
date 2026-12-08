@@ -168,9 +168,11 @@ The only "secret" in the project is that one key, documented in `.env.example`
 ## ✅ Tests & CI
 
 ```bash
-node --test        # 42 unit tests: score, index, filters, formatting, plus
+node --test        # 58 unit tests: score, index, filters, formatting, plus
                    # heatmap prep, presets, CSV export, series normalisation,
-                   # range position and snapshot deltas
+                   # range position and snapshot deltas — plus the v3.1
+                   # hardening suite (CSV formula-injection guard, URL
+                   # validation, corrupt-cache and per-call stale handling)
 npm run check      # node --check over every JS file
 ```
 
@@ -181,10 +183,11 @@ touches the network or a real API key.
 ## ⚠️ Notes
 
 - CoinGecko's free/public tier is rate-limited; TailScope caches aggressively
-  (5-minute TTL) and labels stale data when it has to serve it.
+  (5-minute TTL by default; the radar itself uses a 3-minute window matched
+  to the auto-refresh cadence) and labels stale data when it has to serve it.
 - Snapshot deltas compare against the first successful load of your previous
-  visit; the two datasets share one snapshot slot, so switching datasets
-  re-baselines the deltas on the next visit.
+  visit. Each dataset keeps its own snapshot slot, so switching datasets
+  never mixes the two baselines.
 - TailScope is a discovery tool for a hackathon. It is **not financial advice**.
 
 ## 📄 License

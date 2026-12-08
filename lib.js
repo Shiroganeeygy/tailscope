@@ -142,13 +142,14 @@ export function computeLongTailIndex(coins) {
  * @returns {string}
  */
 export function fmtUSD(n, compact) {
-  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  if (n === null || n === undefined || typeof n !== 'number' || !Number.isFinite(n)) return '—';
   if (compact) {
     return '$' + new Intl.NumberFormat('en-US', {
       notation: 'compact', maximumFractionDigits: 2
     }).format(n);
   }
-  const digits = n >= 1 ? 2 : n >= 0.01 ? 4 : 8;
+  const abs = Math.abs(n);
+  const digits = abs >= 1 ? 2 : abs >= 0.01 ? 4 : 8;
   return '$' + n.toLocaleString('en-US', {
     minimumFractionDigits: digits, maximumFractionDigits: digits
   });
@@ -185,7 +186,25 @@ export function escapeHtml(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Validate a URL for use in an href: only absolute http(s) URLs pass.
+ * Third-party data (e.g. a token's homepage from the API) must never be
+ * able to smuggle a `javascript:` or `data:` URL into a clickable link.
+ * @param {*} u
+ * @returns {string|null} The normalised URL, or null when unusable.
+ */
+export function safeHttpUrl(u) {
+  if (typeof u !== 'string' || !u.trim()) return null;
+  try {
+    const url = new URL(u.trim());
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -334,9 +353,17 @@ export function applyPreset(coins, preset) {
   }
 }
 
-/** Escape one CSV field (quote when it contains , " or a newline). */
+/**
+ * Escape one CSV field (quote when it contains , " or a newline).
+ * Fields that look like spreadsheet formulas (=, +, -, @ …) are prefixed
+ * with a single quote so a hostile token name cannot execute as a formula
+ * when the export is opened in Excel/Sheets (CSV injection). Plain numbers
+ * — including negative changes — are exempt: Number() parses them, and a
+ * bare number is not a formula.
+ */
 function csvField(v) {
-  const s = v === null || v === undefined ? '' : String(v);
+  let s = v === null || v === undefined ? '' : String(v);
+  if (/^[=+@\t\r-]/.test(s) && Number.isNaN(Number(s))) s = "'" + s;
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
@@ -413,7 +440,9 @@ export function rangePosition(price, low, high) {
 export function buildSnapshot(coins) {
   const scores = {};
   for (const c of Array.isArray(coins) ? coins : []) {
-    if (c && c.id) scores[c.id] = c.score;
+    if (c && c.id && typeof c.score === 'number' && Number.isFinite(c.score)) {
+      scores[c.id] = c.score;
+    }
   }
   return { ts: Date.now(), scores };
 }
@@ -430,11 +459,17 @@ export function snapshotDelta(prev, coins) {
   const prevScores = prev && prev.scores ? prev.scores : null;
   for (const c of Array.isArray(coins) ? coins : []) {
     if (!c || !c.id) continue;
+    const prevVal = prevScores
+      ? prevScores[c.id] : undefined;
     if (!prevScores) {
       out.set(c.id, { delta: null, isNew: false });
-    } else if (Object.prototype.hasOwnProperty.call(prevScores, c.id)) {
-      out.set(c.id, { delta: c.score - prevScores[c.id], isNew: false });
+    } else if (typeof prevVal === 'number' && Number.isFinite(prevVal) &&
+               typeof c.score === 'number' && Number.isFinite(c.score)) {
+      out.set(c.id, { delta: c.score - prevVal, isNew: false });
     } else {
+      // Absent — or present but corrupt (non-numeric, e.g. a hand-edited
+      // localStorage entry): treat as newly seen rather than computing a
+      // NaN delta that would render as "▼NaN" in the UI.
       out.set(c.id, { delta: null, isNew: true });
     }
   }
@@ -452,17 +487,23 @@ export function snapshotDelta(prev, coins) {
 export function sortCoins(coins, key, dir) {
   const value = (c) => {
     switch (key) {
-      case 'score': return c.score;
       case 'name': return (c.name || '').toLowerCase();
-      case 'change24': return c.change24 == null ? -Infinity : c.change24;
-      case 'change7d': return c.change7d == null ? -Infinity : c.change7d;
-      case 'volRatio': return c.volRatio;
-      default: return c[key] == null ? -Infinity : c[key];
+      default: return c[key];
     }
   };
+  // Missing values (null / undefined / NaN — e.g. a coin with no 24h
+  // change reported) always sort LAST, in both directions. Mapping them
+  // to -Infinity put them last descending but first ascending.
+  const missing = (v) => v === null || v === undefined ||
+    (typeof v === 'number' && Number.isNaN(v));
   return [...coins].sort((a, b) => {
     const va = value(a);
     const vb = value(b);
+    const ma = missing(va);
+    const mb = missing(vb);
+    if (ma && mb) return 0;
+    if (ma) return 1;
+    if (mb) return -1;
     if (va < vb) return -1 * dir;
     if (va > vb) return 1 * dir;
     return 0;

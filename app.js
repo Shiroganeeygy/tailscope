@@ -20,12 +20,12 @@
  * with 24h range bar, ATH/ATL, supply stats and category tags.
  */
 
-import { apiGet, lastWasStale } from './api.js';
+import { apiGet, apiGetWithMeta } from './api.js';
 import {
   applyPreset, buildSnapshot, coinsToCsv, computeLongTailIndex, enrichCoin,
   escapeHtml, filterCoins, fmtPct, fmtUSD, heatStyle, heatmapCells,
-  normalizeSeries, pctClass, rangePosition, scoreTier, snapshotDelta,
-  sortCoins
+  normalizeSeries, pctClass, rangePosition, safeHttpUrl, scoreTier,
+  snapshotDelta, sortCoins
 } from './lib.js';
 
 const TOP_N_EXCLUDED = 20;      // majors removed from the radar list
@@ -72,9 +72,14 @@ const els = {};
 
 /* ---------------- Snapshot (score deltas vs last visit) ---------------- */
 
+/** Each dataset keeps its OWN snapshot slot, so baselines never mix. */
+function snapshotKey() {
+  return SNAPSHOT_KEY + ':' + state.dataset;
+}
+
 function loadSnapshot() {
   try {
-    const raw = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || 'null');
+    const raw = JSON.parse(localStorage.getItem(snapshotKey()) || 'null');
     return raw && raw.scores ? raw : null;
   } catch {
     return null;
@@ -83,7 +88,7 @@ function loadSnapshot() {
 
 function saveSnapshot() {
   try {
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(buildSnapshot(state.coins)));
+    localStorage.setItem(snapshotKey(), JSON.stringify(buildSnapshot(state.coins)));
   } catch { /* best-effort */ }
 }
 
@@ -196,12 +201,32 @@ function drawSparkline(canvas, prices, positive, glow) {
   ctx.fill();
 }
 
+/**
+ * Fit a canvas's backing store to its CSS size × devicePixelRatio
+ * (capped at 2) and return { ctx, w, h } in CSS pixels with the context
+ * pre-scaled. The modal charts are CSS-stretched to the modal width, so
+ * drawing at the fixed 720×240 attribute size looked blurry on retina
+ * displays and wide screens.
+ */
+function fitCanvas(canvas) {
+  const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
+  const w = canvas.clientWidth || canvas.width;
+  const h = canvas.clientHeight || canvas.height;
+  const W = Math.max(2, Math.round(w * dpr));
+  const H = Math.max(2, Math.round(h * dpr));
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+  const ctx = canvas.getContext('2d');
+  if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
 /** Draw the larger detail-modal price chart. */
 function drawChart(canvas, prices) {
   if (!canvas || !prices || prices.length < 2) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  const ctx = canvas.getContext('2d');
+  const { ctx, w, h } = fitCanvas(canvas);
   if (!ctx) return;
   const values = prices.map((p) => p[1]);
   const min = Math.min(...values);
@@ -289,10 +314,14 @@ function render() {
   }
   const filtered = currentView();
   const topScore = state.coins.reduce((m, c) => Math.max(m, c.score), 0);
+  // Heatmap cells drop coins without a market cap, so the heatmap's
+  // empty state must follow the CELL count — a filtered set whose coins
+  // all lack a market cap would otherwise show a blank grid with no note.
+  const cells = heatmapCells(filtered);
 
   els.tableEmpty.hidden = filtered.length > 0;
   els.cardsEmpty.hidden = filtered.length > 0;
-  els.heatmapEmpty.hidden = filtered.length > 0;
+  els.heatmapEmpty.hidden = cells.length > 0;
 
   els.radarBody.innerHTML = filtered.map((c, i) =>
     '<tr data-open="' + escapeHtml(c.id) + '" title="Click for details" style="--i:' + Math.min(i, 24) + '">' +
@@ -331,7 +360,7 @@ function render() {
   ).join('');
 
   // Heatmap: same filtered set, sized by market cap, coloured by 7d change.
-  els.heatmapGrid.innerHTML = heatmapCells(filtered).map((cell, i) => {
+  els.heatmapGrid.innerHTML = cells.map((cell, i) => {
     const hs = heatStyle(cell.change7d);
     const coin = state.coins.find((c) => c.id === cell.id);
     return '<button type="button" class="heat-cell" data-open="' + escapeHtml(cell.id) +
@@ -358,8 +387,8 @@ function render() {
 }
 
 function populateCompareSelects() {
-  const options = [...state.coins]
-    .sort((a, b) => b.score - a.score)
+  const byScore = [...state.coins].sort((a, b) => b.score - a.score);
+  const options = byScore
     .map((c) => '<option value="' + escapeHtml(c.id) + '">' +
       escapeHtml((c.symbol || '').toUpperCase()) + ' — ' + escapeHtml(c.name) +
       ' (score ' + c.score + ')</option>').join('');
@@ -368,10 +397,11 @@ function populateCompareSelects() {
   els.compareA.innerHTML = options;
   els.compareB.innerHTML = options;
   if (state.coins.length > 1) {
-    els.compareA.value = state.coins.some((c) => c.id === prevA) ? prevA : state.coins[0].id;
-    const fallbackB = [...state.coins].sort((a, b) => b.score - a.score)[1];
+    // Defaults: the two highest-scored tokens (previously A defaulted to
+    // the largest-cap coin while B defaulted by score — inconsistent).
+    els.compareA.value = state.coins.some((c) => c.id === prevA) ? prevA : byScore[0].id;
     els.compareB.value = state.coins.some((c) => c.id === prevB) && prevB !== els.compareA.value
-      ? prevB : (fallbackB ? fallbackB.id : els.compareA.value);
+      ? prevB : (byScore[1] ? byScore[1].id : els.compareA.value);
   }
 }
 
@@ -403,7 +433,10 @@ function renderIndex() {
 /* ---------------- Rendering: trending ---------------- */
 
 function renderTrending(json) {
-  const items = (json && Array.isArray(json.coins)) ? json.coins : [];
+  // Drop malformed entries up front: one item without `.item` would
+  // otherwise throw inside the sort and kill the whole strip.
+  const items = (json && Array.isArray(json.coins))
+    ? json.coins.filter((t) => t && t.item && t.item.id) : [];
   if (!items.length) { els.trendingSection.hidden = true; return; }
   // Solana-ecosystem members of the trending list come first.
   const sorted = [...items].sort((a, b) => {
@@ -444,7 +477,7 @@ function renderPools(json) {
     return '<article class="card pool-card">' +
       '<div class="card-head"><div><div class="token-name">' + escapeHtml(a.name || 'Pool') + '</div>' +
       '<div class="token-symbol">' + escapeHtml(dex) + '</div></div>' +
-      '<span class="score-badge pool-badge">' + fmtPct(chg) + '</span></div>' +
+      '<span class="pool-badge">' + fmtPct(chg) + '</span></div>' +
       '<div class="card-row"><span>Base price</span><b>' + fmtUSD(price) + '</b></div>' +
       '<div class="card-row"><span>Volume 24h</span><b>' + fmtUSD(vol, true) + '</b></div>' +
       '<div class="card-row"><span>Liquidity</span><b>' + fmtUSD(liq, true) + '</b></div>' +
@@ -463,19 +496,26 @@ function openModal() {
 
 function closeModal() {
   els.detailModal.hidden = true;
-  document.body.style.overflow = '';
+  // Only unlock background scrolling when no other modal is still open.
+  if (els.compareModal.hidden) document.body.style.overflow = '';
   state.detail.id = null;
 }
 
 function stripTags(html) {
-  const div = document.createElement('div');
-  div.innerHTML = html || '';
-  return (div.textContent || '').trim();
+  if (!html) return '';
+  // DOMParser documents are inert: scripts never run and subresources
+  // (e.g. an <img onerror> in a third-party token description) never
+  // load — unlike innerHTML on a live-document element.
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  return (doc.body && doc.body.textContent || '').trim();
 }
+
+let chartSeq = 0; // invalidates in-flight chart loads (range clicks / reopens)
 
 async function openDetail(id) {
   state.detail.id = id;
   state.detail.days = 7;
+  chartSeq += 1; // a chart still loading for a previous open must not draw
   openModal();
   els.detailContent.innerHTML = '<p class="loading">Loading token details…</p>';
   try {
@@ -487,10 +527,13 @@ async function openDetail(id) {
     const md = coin.market_data || {};
     const usd = (obj) => (obj && typeof obj.usd === 'number' ? obj.usd : null);
     const desc = stripTags(coin.description && coin.description.en);
-    const homepage = coin.links && Array.isArray(coin.links.homepage)
-      ? coin.links.homepage.find((u) => u) : null;
-    const explorer = coin.links && Array.isArray(coin.links.blockchain_site)
-      ? coin.links.blockchain_site.find((u) => u) : null;
+    // Links come from third-party API data: only http(s) URLs may become
+    // hrefs, so a `javascript:`/`data:` value can never turn into a
+    // clickable script (escapeHtml alone does not stop those schemes).
+    const firstUrl = (arr) => safeHttpUrl(
+      Array.isArray(arr) ? arr.find((u) => u) : null);
+    const homepage = coin.links ? firstUrl(coin.links.homepage) : null;
+    const explorer = coin.links ? firstUrl(coin.links.blockchain_site) : null;
     const categories = Array.isArray(coin.categories)
       ? coin.categories.filter(Boolean).slice(0, 8) : [];
     const price = usd(md.current_price);
@@ -506,7 +549,7 @@ async function openDetail(id) {
           ? '<img src="' + escapeHtml(coin.image.large) + '" alt="">' : '') +
         '<div><h2 id="detailName">' + escapeHtml(coin.name) + '</h2>' +
         '<div class="token-symbol">' + escapeHtml(coin.symbol) +
-          (coin.market_cap_rank ? ' · Rank #' + coin.market_cap_rank : '') + '</div></div>' +
+          (coin.market_cap_rank ? ' · Rank #' + escapeHtml(coin.market_cap_rank) : '') + '</div></div>' +
         (radarCoin ? '<span class="detail-score">' + scorePill(radarCoin) + '</span>' : '') +
         '<span class="detail-price">' + fmtUSD(price) + '</span>' +
       '</div>' +
@@ -570,11 +613,15 @@ async function openDetail(id) {
 
 async function loadChart(id, days) {
   state.detail.days = days;
+  const seq = ++chartSeq;
   try {
     const json = await apiGet('/coins/' + encodeURIComponent(id) + '/market_chart', {
       vs_currency: 'usd', days: String(days)
     });
-    if (state.detail.id !== id) return;
+    // A newer range click (or a reopened modal) supersedes this load —
+    // without the sequence check, whichever response arrived LAST won,
+    // even if it belonged to a range the user had already left.
+    if (state.detail.id !== id || seq !== chartSeq) return;
     const canvas = document.getElementById('detailChart');
     const range = document.getElementById('chartRange');
     if (!canvas || !json || !Array.isArray(json.prices)) return;
@@ -600,16 +647,14 @@ function openCompareModal() {
 
 function closeCompareModal() {
   els.compareModal.hidden = true;
-  document.body.style.overflow = '';
+  if (els.detailModal.hidden) document.body.style.overflow = '';
   state.compare.open = false;
 }
 
 /** Draw two normalised (% change) series overlaid on one canvas. */
 function drawCompareChart(canvas, norm) {
   if (!canvas || !norm) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  const ctx = canvas.getContext('2d');
+  const { ctx, w, h } = fitCanvas(canvas);
   if (!ctx) return;
   const all = [...norm.a, ...norm.b];
   const min = Math.min(0, ...all);
@@ -647,6 +692,8 @@ function drawCompareChart(canvas, norm) {
   ctx.fillText(fmtPct(min), padX + 2, Y(min) - 3);
 }
 
+let compareSeq = 0; // invalidates a compare load superseded by a newer one
+
 async function runCompare() {
   const idA = els.compareA.value;
   const idB = els.compareB.value;
@@ -657,6 +704,7 @@ async function runCompare() {
   }
   hideError();
   openCompareModal();
+  const seq = ++compareSeq;
   els.compareContent.innerHTML = '<p class="loading">Loading comparison…</p>';
   try {
     const [coinA, coinB, chartA, chartB] = await Promise.all([
@@ -671,7 +719,9 @@ async function runCompare() {
       apiGet('/coins/' + encodeURIComponent(idA) + '/market_chart', { vs_currency: 'usd', days: '30' }),
       apiGet('/coins/' + encodeURIComponent(idB) + '/market_chart', { vs_currency: 'usd', days: '30' })
     ]);
-    if (!state.compare.open) return;
+    // Closed meanwhile — or closed and REOPENED for a different pair,
+    // in which case this older result must not overwrite the newer one.
+    if (!state.compare.open || seq !== compareSeq) return;
     const usd = (coin, obj) => {
       const md = coin.market_data || {};
       const v = md[obj];
@@ -683,7 +733,7 @@ async function runCompare() {
         (coin.image && coin.image.large ? '<img src="' + escapeHtml(coin.image.large) + '" alt="">' : '') +
         '<div><div class="token-name">' + escapeHtml(coin.name) + '</div>' +
         '<div class="token-symbol">' + escapeHtml(coin.symbol) +
-          (coin.market_cap_rank ? ' · Rank #' + coin.market_cap_rank : '') + '</div></div>' +
+          (coin.market_cap_rank ? ' · Rank #' + escapeHtml(coin.market_cap_rank) : '') + '</div></div>' +
         (enriched(coin.id) ? scorePill(enriched(coin.id)) : '') +
       '</div>';
     const row = (label, va, vb) =>
@@ -713,7 +763,7 @@ async function runCompare() {
     );
     drawCompareChart(document.getElementById('compareChart'), norm);
   } catch (err) {
-    if (!state.compare.open) return;
+    if (!state.compare.open || seq !== compareSeq) return;
     els.compareContent.innerHTML =
       '<p class="loading">Could not load the comparison. ' + escapeHtml(err.message) + '</p>';
   }
@@ -762,11 +812,24 @@ async function loadGlobal() {
   } catch { /* decorative — ignore */ }
 }
 
+let marketsSeq = 0; // invalidates superseded markets loads (see loadMarkets)
+
 async function loadMarkets(force = false) {
+  // Overlapping loads are real: the 3-minute auto-refresh can fire while
+  // a manual refresh or a dataset switch is still in flight. Without a
+  // sequence check, whichever response arrived LAST won — so a slow
+  // response for the OLD dataset could overwrite the new one.
+  const seq = ++marketsSeq;
   state.loading = true;
   render();
   try {
-    const coins = await apiGet('/coins/markets', {
+    // ttl matches the auto-refresh cadence: with the API client's
+    // default 5-minute TTL, a 3-minute auto-refresh would almost always
+    // serve the cache and re-stamp "Last updated" with old data.
+    // apiGetWithMeta reports staleness for THIS call — the shared
+    // lastWasStale() flag is unreliable while /global and the pools
+    // request run concurrently.
+    const { data: coins, stale } = await apiGetWithMeta('/coins/markets', {
       vs_currency: 'usd',
       category: state.dataset,
       order: 'market_cap_desc',
@@ -774,7 +837,8 @@ async function loadMarkets(force = false) {
       page: '1',
       sparkline: 'true',
       price_change_percentage: '24h,7d'
-    }, { force });
+    }, { force, ttl: AUTO_REFRESH_MS });
+    if (seq !== marketsSeq) return; // superseded by a newer load
     if (!Array.isArray(coins)) throw new Error('Unexpected response from CoinGecko API.');
     state.knownIds = new Set(coins.map((c) => c.id));
     // Market-cap-descending order: the first TOP_N_EXCLUDED are the majors.
@@ -795,17 +859,22 @@ async function loadMarkets(force = false) {
         'Excluded top ' + majors.length + ' majors: ' +
         majors.map((m) => (m.symbol || '').toUpperCase()).join(', ');
       els.excludedNote.hidden = false;
+    } else {
+      els.excludedNote.hidden = true;
     }
     els.lastUpdated.textContent = 'Last updated: ' + new Date().toLocaleString() +
-      (lastWasStale() ? ' (cached data — rate limited)' : '');
+      (stale ? ' (cached data — rate limited)' : '');
     hideError();
   } catch (err) {
+    if (seq !== marketsSeq) return; // a newer load owns the UI now
     showError('Could not load token data. ' + err.message +
       ' Tip: add your own CoinGecko API key in config.js (see config.example.js).');
   } finally {
-    state.loading = false;
-    render();
-    renderIndex();
+    if (seq === marketsSeq) {
+      state.loading = false;
+      render();
+      renderIndex();
+    }
   }
 }
 
